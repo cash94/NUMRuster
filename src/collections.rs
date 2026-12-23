@@ -1,7 +1,7 @@
 use crate::{
     cover,
-    files::{atomic_write, optional_file},
-    http::Http,
+    files::{Paths, atomic_write, optional_file},
+    http::{DailyQuota, Http},
     model::clean,
     releases::{
         Matched, Publisher,
@@ -44,6 +44,15 @@ struct Collection {
 struct Config {
     collections: Vec<Collection>,
     last_updated: String,
+    /// Titles that failed in the last release. NUMParser ignores this field.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<String>,
+}
+
+/// Whether themes are missing or overdue, so the job should not wait for Friday.
+pub fn unfinished(paths: &Paths) -> bool {
+    Config::read(&paths.state.join("collections.json"))
+        .is_ok_and(|config| !config.pending.is_empty() || config.due(Timestamp::now()))
 }
 
 impl Config {
@@ -149,25 +158,31 @@ enum Entry {
     Kept(Value),
 }
 
-/// Find a theme in the published file, together with the bytes of its cover.
-/// Covers are numbered by position, so a kept theme may need a new number.
-fn published(releases: &Path, title: &str) -> Result<Option<(Value, Option<Vec<u8>>)>> {
+fn published(releases: &Path) -> Result<Option<Vec<Value>>> {
     let path = releases.join("colls_movie_ai.json");
     if !path.try_exists()? {
         return Ok(None);
     }
-    let entries: Vec<Value> =
-        serde_json::from_reader(BufReader::new(GzDecoder::new(File::open(path)?)))?;
-    let Some(mut entry) = entries.into_iter().find(|e| e["name"] == title) else {
-        return Ok(None);
-    };
-    let cover = entry["poster_path"]
+    let input = BufReader::new(GzDecoder::new(File::open(path)?));
+    Ok(Some(serde_json::from_reader(input)?))
+}
+
+/// Reuse a published theme. Covers are numbered by position, so return the
+/// bytes to publish again if the theme has moved.
+fn keep(releases: &Path, mut entry: Value, idx: usize) -> (Value, Option<Vec<u8>>) {
+    let old = entry["poster_path"]
         .as_str()
         .and_then(|s| s.strip_prefix("/releases/imgs/")?.strip_suffix(".png"))
-        .and_then(|s| s.parse::<usize>().ok())
-        .and_then(|n| fs::read(releases.join(format!("imgs/{n}.png"))).ok());
-    entry["poster_path"] = "".into();
-    Ok(Some((entry, cover)))
+        .and_then(|s| s.parse::<usize>().ok());
+    if old == Some(idx) {
+        return (entry, None);
+    }
+    let cover = old.and_then(|n| fs::read(releases.join(format!("imgs/{n}.png"))).ok());
+    entry["poster_path"] = match cover {
+        Some(_) => format!("/releases/imgs/{idx}.png").into(),
+        None => "".into(),
+    };
+    (entry, cover)
 }
 
 impl Publisher {
@@ -236,99 +251,154 @@ impl Publisher {
         ))
     }
 
+    /// Build one theme. `None` means that no film is available locally.
+    async fn collection(
+        &self,
+        idx: usize,
+        collection: &Collection,
+    ) -> Result<Option<(Release, Option<Vec<u8>>)>> {
+        let found = self.parts(collection).await?;
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let cover = self.cover_bytes(&found).await.unwrap_or_else(|err| {
+            tracing::warn!(%err, "cover unavailable");
+            None
+        });
+        let release = Release {
+            name: collection.title.clone(),
+            overview: collection.overview.clone(),
+            parts: found.iter().map(|m| m.item(&self.tmdb.http.host)).collect(),
+            poster_path: match cover {
+                Some(_) => format!("/releases/imgs/{idx}.png"),
+                None => String::new(),
+            },
+            backdrop_path: String::new(),
+        };
+        Ok(Some((release, cover)))
+    }
+
+    /// Complete the failed themes first, then rebuild everything once a week.
     pub async fn collections(&self) -> Result<()> {
         let path = self.paths.state.join("collections.json");
         let mut config = Config::read(&path)?;
-        if !config.due(Timestamp::now()) {
+        config
+            .pending
+            .retain(|title| config.collections.iter().any(|c| c.title == *title));
+        let weekly = config.due(Timestamp::now());
+        if !weekly && config.pending.is_empty() {
             return Ok(());
         }
         if self.catalog.rows.is_empty() {
             tracing::warn!("empty catalog, skipping collections");
             return Ok(());
         }
-        config.update(&self.tmdb.http).await?;
+        if !config.pending.is_empty() {
+            match self.build(&path, config, false).await {
+                Ok(exhausted) if exhausted || !weekly => return Ok(()),
+                Ok(_) => {}
+                Err(err) if !weekly || err.is::<DailyQuota>() => return Err(err),
+                // One broken theme must not block the weekly release forever.
+                Err(err) => tracing::warn!(%err, "failed collections not completed"),
+            }
+            config = Config::read(&path)?;
+        }
+        self.build(&path, config, true).await.map(drop)
+    }
+
+    /// Publish all themes, or only the pending ones next to the published rest.
+    /// Returns whether the daily quota ran out before the end.
+    async fn build(&self, path: &Path, mut config: Config, weekly: bool) -> Result<bool> {
+        let pending: HashSet<_> = std::mem::take(&mut config.pending).into_iter().collect();
+        if weekly {
+            config.update(&self.tmdb.http).await?;
+        }
+        let dir = self.paths.releases.clone();
+        let previous = tokio::task::spawn_blocking(move || published(&dir))
+            .await?
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, "cannot read previous collections");
+                None
+            });
+        // Without the published file there is nothing to keep for the others.
+        let rebuild_all = weekly || previous.is_none();
+        let previous = previous.unwrap_or_default();
+
         let mut releases = Vec::new();
         let mut posters = Vec::new();
-        let mut fresh = 0;
-        let mut failed = 0;
+        let (mut fresh, mut empty) = (0, 0);
+        let mut exhausted = false;
         for (idx, collection) in config.collections.iter().enumerate() {
-            tracing::info!(
-                collection = idx + 1,
-                total = config.collections.len(),
-                "building collection"
-            );
-            let poster_path = format!("/releases/imgs/{idx}.png");
-            let poster_file = self.paths.releases.join(format!("imgs/{idx}.png"));
-            let found = match self.parts(collection).await {
-                Ok(found) => found,
-                Err(err) => {
-                    failed += 1;
-                    let dir = self.paths.releases.clone();
-                    let title = collection.title.clone();
-                    let previous = tokio::task::spawn_blocking(move || published(&dir, &title))
-                        .await?
-                        .unwrap_or_else(|err| {
-                            tracing::warn!(%err, "cannot read previous collections");
-                            None
-                        });
-                    tracing::warn!(
-                        collection = idx + 1,
-                        error = %format!("{err:#}"),
-                        kept_previous = previous.is_some(),
-                        "collection failed"
-                    );
-                    if let Some((mut entry, cover)) = previous {
-                        if let Some(bytes) = cover {
-                            entry["poster_path"] = poster_path.into();
-                            posters.push((poster_file, bytes));
-                        }
-                        releases.push(Entry::Kept(entry));
+            let wanted = rebuild_all || pending.contains(&collection.title);
+            if wanted && exhausted {
+                config.pending.push(collection.title.clone());
+            } else if wanted {
+                tracing::info!(
+                    collection = idx + 1,
+                    total = config.collections.len(),
+                    "building collection"
+                );
+                match self.collection(idx, collection).await {
+                    Ok(Some((release, cover))) => {
+                        fresh += 1;
+                        releases.push(Entry::Fresh(release));
+                        posters.extend(cover.map(|bytes| (idx, bytes)));
+                        continue;
                     }
-                    continue;
+                    Ok(None) => {
+                        empty += 1;
+                        continue;
+                    }
+                    Err(err) => {
+                        exhausted = err.is::<DailyQuota>();
+                        tracing::warn!(
+                            collection = idx + 1,
+                            error = %format!("{err:#}"),
+                            "collection failed"
+                        );
+                        config.pending.push(collection.title.clone());
+                    }
                 }
-            };
-            if found.is_empty() {
-                continue;
             }
-            let mut release = Release {
-                name: collection.title.clone(),
-                overview: collection.overview.clone(),
-                parts: found.iter().map(|m| m.item(&self.tmdb.http.host)).collect(),
-                poster_path: String::new(),
-                backdrop_path: String::new(),
-            };
-            match self.cover_bytes(&found).await {
-                Ok(Some(bytes)) => {
-                    release.poster_path = poster_path;
-                    posters.push((poster_file, bytes));
-                }
-                Ok(None) => {}
-                Err(err) => tracing::warn!(%err, "cover unavailable"),
+            if let Some(entry) = previous.iter().find(|e| e["name"] == collection.title) {
+                let dir = self.paths.releases.clone();
+                let entry = entry.clone();
+                let (entry, cover) =
+                    tokio::task::spawn_blocking(move || keep(&dir, entry, idx)).await?;
+                releases.push(Entry::Kept(entry));
+                posters.extend(cover.map(|bytes| (idx, bytes)));
             }
-            releases.push(Entry::Fresh(release));
-            fresh += 1;
         }
+        let failed = config.pending.len();
+        if fresh + empty == 0 && exhausted {
+            return Err(DailyQuota.into());
+        }
+        // A retry may also finish by learning that a theme has no local films.
         ensure!(
-            fresh > 0,
+            fresh > 0 || (!rebuild_all && empty > 0 && !releases.is_empty()),
             "no collections built ({failed} failed), preserving previous collections"
         );
         tracing::info!(fresh, failed, "publishing collections");
-        let dest = self.paths.releases.join("colls_movie_ai.json");
+        if weekly {
+            config.last_updated = Timestamp::now().to_string();
+        }
+        let dir = self.paths.releases.clone();
+        let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
-            for (filename, png) in posters {
-                atomic_write(&filename, true, |file| {
+            for (idx, png) in posters {
+                atomic_write(&dir.join(format!("imgs/{idx}.png")), true, |file| {
                     file.write_all(&png)?;
                     Ok(())
                 })?;
             }
-            export::gzip(&dest, &releases)?;
-            config.last_updated = Timestamp::now().to_string();
+            export::gzip(&dir.join("colls_movie_ai.json"), &releases)?;
             atomic_write(&path, false, |file| {
                 serde_json::to_writer(file, &config)?;
                 Ok(())
             })
         })
-        .await?
+        .await??;
+        Ok(exhausted)
     }
 }
 
@@ -365,6 +435,7 @@ mod tests {
                 SIZE
             ],
             last_updated: "2026-01-01T00:00:00Z".into(),
+            pending: vec![],
         };
         assert!(!config.due("2026-01-07T16:00:00Z".parse().unwrap()));
         assert!(config.due("2026-01-07T16:00:01Z".parse().unwrap()));

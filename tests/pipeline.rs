@@ -4,6 +4,7 @@ use anyhow::Result;
 use common::{Fake, movie, ok};
 use flate2::read::{DeflateDecoder, GzDecoder};
 use numruster::{
+    collections::unfinished,
     files::Paths,
     http::{Http, Reply, Request, Service},
     model::Torrent,
@@ -364,6 +365,172 @@ async fn failed_collections_keep_previous_versions_without_blocking_others() -> 
     // The rotated theme shifted every position by one.
     assert_eq!(data[1]["poster_path"], "/releases/imgs/2.png");
     assert_eq!(fs::read(paths.releases.join("imgs/2.png"))?, b"old cover");
+
+    // The next run asks Gemini only for the two failed themes.
+    let saved: Value = serde_json::from_slice(&fs::read(&config)?)?;
+    assert_eq!(saved["Pending"], json!(["Старая", "Без копии"]));
+    assert!(unfinished(&paths));
+    let retry = |answers: [Option<&'static str>; 2]| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let log = calls.clone();
+        let http = Http::with_transport(
+            "https://fixture.test",
+            Arc::new(Fake(move |req: &Request| {
+                if req.service == Service::Tmdb {
+                    let pines = req.url.query_pairs().any(|(_, v)| v == "Pines");
+                    let found = if pines { vec![movie()] } else { vec![] };
+                    return ok(json!({"results":found}));
+                }
+                match answers[log.fetch_add(1, Ordering::SeqCst)] {
+                    Some(text) => ok(json!({"candidates":[{"content":{"parts":[{"text":text}]}}]})),
+                    None => Reply {
+                        status: 400,
+                        body: vec![],
+                    },
+                }
+            })),
+        );
+        (http, calls)
+    };
+    let before = (fs::read(&release)?, fs::read(&config)?);
+    let (http, calls) = retry([None, None]);
+    publisher.tmdb.http = http;
+    assert!(publisher.collections().await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!((fs::read(&release)?, fs::read(&config)?), before);
+
+    let (http, calls) = retry([None, Some("Pines (2026)")]);
+    publisher.tmdb.http = http;
+    publisher.collections().await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let data = read(&release);
+    assert_eq!(data.as_array().unwrap().len(), 3);
+    assert_eq!(data[0]["name"], "Зима");
+    assert_eq!(data[1]["poster_path"], "/releases/imgs/2.png");
+    assert_eq!(data[2]["name"], "Без копии");
+    assert_eq!(data[2]["parts"][0]["id"], 77);
+    let state: Value = serde_json::from_slice(&fs::read(&config)?)?;
+    assert_eq!(state["Pending"], json!(["Старая"]));
+    assert_eq!(state["LastUpdated"], saved["LastUpdated"]);
+    assert_eq!(state["Collections"], saved["Collections"]);
+
+    // A theme without local films is finished too, and leaves the release.
+    let (http, calls) = retry([Some("No match (2000)"), None]);
+    publisher.tmdb.http = http;
+    publisher.collections().await?;
+    publisher.collections().await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read(&release).as_array().unwrap().len(), 2);
+    assert!(!unfinished(&paths));
+    Ok(())
+}
+
+#[tokio::test]
+async fn daily_quota_spreads_collections_over_several_runs_before_the_next_update() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let paths = Paths::new(root.path(), root.path());
+    let store = Arc::new(Store::open(&paths.db())?);
+    let rows: Vec<Torrent> = serde_json::from_str(include_str!("fixtures/list.go.json"))?;
+    store.merge(&rows)?;
+    let catalog = Arc::new(Catalog::new(store.load()?));
+    let themes: Vec<_> = (0..50)
+        .map(|i| json!({"Title":format!("Тема {i}"),"Overview":"О","Prompt":"П"}))
+        .collect();
+    let config = paths.state.join("collections.json");
+    let old = "2001-01-01T00:00:00Z";
+    fs::write(
+        &config,
+        json!({"Collections":themes,"LastUpdated":old}).to_string(),
+    )?;
+    let release = paths.releases.join("colls_movie_ai.json");
+
+    // Each run has a new daily quota: (quota, requests made, pending themes).
+    for (day, (quota, requests, left)) in [(20, 21, 31), (0, 1, 31), (20, 21, 11), (100, 62, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let log = calls.clone();
+        let http = Http::with_transport(
+            "https://fixture.test",
+            Arc::new(Fake(move |req: &Request| {
+                if req.service == Service::Tmdb {
+                    return ok(json!({"results":[movie()]}));
+                }
+                if log.fetch_add(1, Ordering::SeqCst) >= quota {
+                    return Reply {
+                        status: 429,
+                        ..ok(json!({"error":{"details":[
+                            {"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]},
+                            {"retryDelay":"12s"}
+                        ]}}))
+                    };
+                }
+                let text = req.body.as_ref().unwrap()["contents"][0]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap();
+                let answer = if text.starts_with("Ответь только JSON") {
+                    json!([{"Title":format!("Новая {day}"),"Overview":"О","Prompt":"П"}])
+                        .to_string()
+                } else {
+                    "Pines (2026)".into()
+                };
+                ok(json!({"candidates":[{"content":{"parts":[{"text":answer}]}}]}))
+            })),
+        );
+        if day == 3 {
+            // A week has passed. Complete the old release, then start a new one.
+            let mut state: Value = serde_json::from_slice(&fs::read(&config)?)?;
+            state["LastUpdated"] = json!(old);
+            fs::write(&config, state.to_string())?;
+        }
+        let publisher = Publisher {
+            paths: paths.clone(),
+            tmdb: Tmdb {
+                http,
+                store: store.clone(),
+            },
+            catalog: catalog.clone(),
+        };
+        assert_eq!(publisher.collections().await.is_ok(), quota > 0);
+        assert_eq!(calls.load(Ordering::SeqCst), requests, "day {day}");
+        let state: Value = serde_json::from_slice(&fs::read(&config)?)?;
+        assert_eq!(state["Pending"].as_array().map_or(0, Vec::len), left);
+        assert_eq!(unfinished(&paths), left > 0);
+        assert_eq!(read(&release).as_array().unwrap().len(), 50 - left);
+        let first = if day == 3 {
+            "Новая 3"
+        } else {
+            "Новая 0"
+        };
+        assert_eq!(state["Collections"][0]["Title"], first);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn waits_as_long_as_gemini_asks_after_a_minute_limit() -> Result<()> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let log = count.clone();
+    let http = Http::with_transport(
+        "https://fixture.test",
+        Arc::new(Fake(move |_: &Request| {
+            if log.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Reply {
+                    status: 429,
+                    ..ok(json!({"error":{"details":[
+                        {"violations":[{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel"}]},
+                        {"retryDelay":"34.2s"}
+                    ]}}))
+                };
+            }
+            ok(json!({"candidates":[{"content":{"parts":[{"text":"done"}]}}]}))
+        })),
+    );
+    let start = tokio::time::Instant::now();
+    assert_eq!(http.generate("test").await?, "done");
+    assert_eq!(start.elapsed().as_secs(), 36);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
     Ok(())
 }
 

@@ -1,4 +1,5 @@
 use crate::{
+    collections,
     config::{Config, Overrides},
     files::Paths,
     http::Http,
@@ -10,7 +11,7 @@ use crate::{
     web::App,
 };
 use anyhow::{Context, Result, ensure};
-use jiff::{ZonedDateTime, civil::Weekday};
+use jiff::{ZonedDateTime, civil::Weekday, tz::TimeZone};
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     process::Command,
@@ -26,8 +27,26 @@ pub enum Job {
 
 pub const ALL: [Job; 3] = [Job::Releases, Job::Years, Job::Collections];
 
+/// Gemini resets daily quotas at midnight Pacific time. Allow a small margin.
+fn after_quota_reset(now: &ZonedDateTime) -> Result<ZonedDateTime> {
+    let pacific = TimeZone::posix("PST8PDT,M3.2.0,M11.1.0")?;
+    let mut date = now.with_time_zone(pacific.clone()).date();
+    loop {
+        let reset = date.at(0, 5, 0, 0).to_zoned_datetime(pacific.clone())?;
+        if reset.timestamp() > now.timestamp() {
+            return Ok(reset.with_time_zone(now.time_zone().clone()));
+        }
+        date = date.tomorrow()?;
+    }
+}
+
 impl Job {
-    fn next(self, now: &ZonedDateTime) -> Result<ZonedDateTime> {
+    /// Collections are weekly. An unfinished release continues every day, as
+    /// soon as the Gemini quota is available again.
+    fn next(self, now: &ZonedDateTime, unfinished: bool) -> Result<ZonedDateTime> {
+        if self == Self::Collections && unfinished {
+            return after_quota_reset(now);
+        }
         let times: &[(i8, i8)] = match self {
             Self::Releases => &[
                 (2, 0),
@@ -182,12 +201,16 @@ impl Jobs {
         Ok(())
     }
 
+    fn next_run(&self, job: Job) -> Result<ZonedDateTime> {
+        let unfinished = job == Job::Collections && collections::unfinished(&self.app.paths);
+        job.next(&ZonedDateTime::now(), unfinished)
+    }
+
     pub async fn schedule(&self) -> Result<()> {
         let _ = self.run_all(&ALL).await;
-        let now = ZonedDateTime::now();
         let mut schedule: Vec<_> = ALL
             .into_iter()
-            .map(|job| Ok((job, job.next(&now)?)))
+            .map(|job| Ok((job, self.next_run(job)?)))
             .collect::<Result<_>>()?;
         loop {
             let now = ZonedDateTime::now();
@@ -197,7 +220,7 @@ impl Jobs {
                 .unwrap();
             if next.timestamp() <= now.timestamp() {
                 let _ = self.run_all(&[*job]).await;
-                *next = job.next(&ZonedDateTime::now())?;
+                *next = self.next_run(*job)?;
             } else {
                 // Recheck wall time regularly to handle clock adjustments.
                 let secs = next.timestamp().duration_since(now.timestamp()).as_secs();
@@ -215,16 +238,27 @@ mod tests {
     fn schedules_all_eight_slots_and_rolls_over_to_tomorrow() -> Result<()> {
         let mut now: ZonedDateTime = "2026-12-23T01:00+00:00[UTC]".parse()?;
         for hour in [2, 5, 8, 11, 14, 17, 20, 23, 2] {
-            now = Job::Releases.next(&now)?;
+            now = Job::Releases.next(&now, false)?;
             assert_eq!(now.hour(), hour);
         }
         assert_eq!(now.date().to_string(), "2026-12-24");
-        let years = Job::Years.next(&now)?;
+        let years = Job::Years.next(&now, false)?;
         assert_eq!((years.hour(), years.minute()), (2, 30));
-        let friday = Job::Collections.next(&now)?;
+        let friday = Job::Collections.next(&now, false)?;
         assert_eq!(friday.date().to_string(), "2026-12-25");
+        let mut retry = now.clone();
+        for expected in ["2026-12-24T08:05:00Z", "2026-12-25T08:05:00Z"] {
+            retry = Job::Collections.next(&retry, true)?;
+            assert_eq!(retry.timestamp().to_string(), expected);
+        }
+        let summer: ZonedDateTime = "2026-07-01T12:00+03:00[Asia/Jerusalem]".parse()?;
+        let retry = Job::Collections.next(&summer, true)?;
         assert_eq!(
-            Job::Collections.next(&friday)?.date().to_string(),
+            retry.to_string(),
+            "2026-07-02T10:05:00+03:00[Asia/Jerusalem]"
+        );
+        assert_eq!(
+            Job::Collections.next(&friday, false)?.date().to_string(),
             "2027-01-01"
         );
         Ok(())

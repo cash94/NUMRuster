@@ -62,6 +62,40 @@ pub(crate) fn not_found(err: &anyhow::Error) -> bool {
     matches!(err.downcast_ref::<HttpStatus>(), Some(HttpStatus(_, 404)))
 }
 
+/// The Gemini requests-per-day quota is used up. Retrying before the reset is useless.
+#[derive(Debug)]
+pub(crate) struct DailyQuota;
+
+impl std::fmt::Display for DailyQuota {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gemini daily quota exhausted until midnight Pacific time")
+    }
+}
+
+impl std::error::Error for DailyQuota {}
+
+/// Read a Gemini 429 body: whether the daily quota is exhausted, and otherwise
+/// how many seconds the service asks to wait.
+fn rate_limit(body: &[u8]) -> (bool, Option<u64>) {
+    let data: Value = serde_json::from_slice(body).unwrap_or_default();
+    let details = || data["error"]["details"].as_array().into_iter().flatten();
+    let daily = details()
+        .filter_map(|d| d["violations"].as_array())
+        .flatten()
+        .filter_map(|v| v["quotaId"].as_str())
+        .any(|id| id.contains("PerDay"));
+    let delay = details()
+        .find_map(|d| {
+            d["retryDelay"]
+                .as_str()?
+                .strip_suffix('s')?
+                .parse::<f64>()
+                .ok()
+        })
+        .map(|s| (s.ceil() as u64).saturating_add(1).min(120));
+    (daily, delay)
+}
+
 pub struct Request {
     pub service: Service,
     pub url: Url,
@@ -177,7 +211,7 @@ impl Network {
         })?;
         let status = response.status().as_u16();
         let mut body = Vec::new();
-        if status == 200 {
+        if status == 200 || (status == 429 && req.service == Service::Gemini) {
             ensure!(
                 response.content_length().unwrap_or(0) <= BODY_LIMIT as u64,
                 "HTTP response too large"
@@ -234,8 +268,17 @@ impl Http {
             Service::Image | Service::Gemini => 3,
         };
         for attempt in 1..=attempts {
+            let mut requested = None;
             let failure = match self.transport.execute(&req).await {
                 Ok(Reply { status: 200, body }) => return Ok(body),
+                Ok(Reply { status: 429, body }) if service == Service::Gemini => {
+                    let (daily, delay) = rate_limit(&body);
+                    if daily {
+                        return Err(DailyQuota.into());
+                    }
+                    requested = delay;
+                    anyhow!("HTTP 429")
+                }
                 Ok(Reply { status, .. }) if status == 429 || (500..=504).contains(&status) => {
                     anyhow!("HTTP {status}")
                 }
@@ -245,12 +288,12 @@ impl Http {
             if attempt == attempts {
                 return Err(failure.context(format!("{service:?} after {attempt} attempts")));
             }
-            let seconds = match service {
+            let seconds = requested.unwrap_or(match service {
                 Service::Tracker if attempt > 5 => 600,
                 Service::Tracker => 60,
                 Service::Tmdb => 20,
                 _ => 5,
-            };
+            });
             tracing::warn!(
                 ?service,
                 attempt,
