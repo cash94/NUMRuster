@@ -24,7 +24,7 @@ fn setup() -> (TempDir, Paths, Router) {
     .unwrap();
     let page = parser::page(include_str!("fixtures/list.html"), "1").unwrap();
     let catalog = Catalog::new(page.items.into_iter().map(Arc::new).collect());
-    let app = App::new(paths.clone(), Arc::new(catalog), "38888".into());
+    let app = App::new(paths.clone(), Arc::new(catalog), Config::default().ports());
     (tmp, paths, app.router())
 }
 
@@ -134,6 +134,63 @@ async fn rejects_remote_forwarded_and_cross_origin_admin_requests() {
 }
 
 #[tokio::test]
+async fn allows_settings_from_the_local_network() {
+    let (_tmp, _, router) = setup();
+    for (peer, host) in [
+        ("192.168.1.20:3001", "192.168.1.2:38888"),
+        ("10.0.0.5:3001", "10.0.0.2:38888"),
+        ("172.31.0.5:3001", "media:38888"),
+        ("169.254.3.4:3001", "media.local:38888"),
+        ("192.168.1.20:3001", "Media.LAN:38888"),
+        ("[::ffff:192.168.1.20]:3001", "192.168.1.2:38888"),
+        ("[fd00::20]:3001", "[fd00::2]:38888"),
+        ("[fe80::20]:3001", "[fe80::2]:38888"),
+    ] {
+        for path in ["/settings", "/api/settings"] {
+            let res = get(&router, request(path, peer, host)).await;
+            assert_eq!(res.status(), StatusCode::OK, "{peer} {host}");
+        }
+        let main = body(get(&router, request("/", peer, host)).await).await;
+        assert!(
+            String::from_utf8(main)
+                .unwrap()
+                .contains("href=\"/settings\"")
+        );
+    }
+    let lan = || request("/api/settings", "192.168.1.20:3001", "192.168.1.2:38888");
+    let settings = data(get(&router, lan()).await).await["settings"].clone();
+    let own = lan().header("origin", "http://192.168.1.2:38888");
+    let saved = post(&router, own, settings.clone()).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    for foreign in ["http://192.168.1.3", "http://outside.test"] {
+        let rejected = post(&router, lan().header("origin", foreign), settings.clone()).await;
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn rejects_settings_requests_from_outside_the_local_network() {
+    let (_tmp, _, router) = setup();
+    for (peer, host) in [
+        ("8.8.8.8:3001", "192.168.1.2:38888"),
+        ("172.32.0.1:3001", "192.168.1.2:38888"),
+        ("[2001:db8::20]:3001", "[fd00::2]:38888"),
+        ("[::ffff:8.8.8.8]:3001", "192.168.1.2:38888"),
+        // A public name that resolves to the server is DNS rebinding.
+        ("192.168.1.20:3001", "outside.test:38888"),
+        ("192.168.1.20:3001", "192.168.1.2.outside.test"),
+        ("192.168.1.20:3001", "local.outside.test"),
+        ("192.168.1.20:3001", "8.8.8.8:38888"),
+    ] {
+        let res = get(&router, request("/api/settings", peer, host)).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{peer} {host}");
+    }
+    let proxied = request("/api/settings", "192.168.1.20:3001", "192.168.1.2:38888")
+        .header("x-real-ip", "192.168.1.30");
+    assert_eq!(get(&router, proxied).await.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn applies_settings_without_mutating_the_catalog() {
     let (_tmp, paths, router) = setup();
     let cfg = get(&router, local("/api/settings")).await;
@@ -167,6 +224,27 @@ async fn applies_settings_without_mutating_the_catalog() {
         assert!(data(result).await["error"].is_string());
         assert_eq!(fs::read(&paths.config).unwrap(), saved);
     }
+}
+
+#[tokio::test]
+async fn password_is_neither_shown_nor_changed_by_the_settings_api() {
+    let (_tmp, paths, router) = setup();
+    Config::store_password(&paths.config, "stored-password-123").unwrap();
+    let loaded = data(get(&router, local("/api/settings")).await).await;
+    assert!(!loaded.to_string().contains("password"));
+    assert_eq!(loaded["settings"]["httpsport"], "8443");
+    let mut new = loaded["settings"].clone();
+    new["httpsport"] = json!("9443");
+    new["httpspassword"] = json!("attacker-password-1");
+    let saved = data(post(&router, local("/api/settings"), new.clone()).await).await;
+    assert_eq!(saved["restart_required"], true);
+    assert!(!saved.to_string().contains("password"));
+    let stored = Config::read(&paths.config).unwrap();
+    assert_eq!(stored.httpspassword, "stored-password-123");
+    assert_eq!(stored.httpsport, "9443");
+    new["httpsport"] = new["port"].clone();
+    let same = post(&router, local("/api/settings"), new).await;
+    assert_eq!(same.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -345,7 +423,7 @@ async fn wire_http_uses_the_actual_peer_for_admin_access() {
     let server = tokio::spawn(serve.into_future());
     for (peer, path, expected, needle) in [
         ("192.0.2.5:98", "/search?query=Pines", 200, "ABC123"),
-        ("192.0.2.5:98", "/api/settings", 403, "localhost"),
+        ("192.0.2.5:98", "/api/settings", 403, "local network"),
         ("127.0.0.1:88", "/api/settings", 200, "restart_required"),
         ("127.0.0.1:88", "/search", 400, "Bad Request"),
     ] {
@@ -385,7 +463,11 @@ async fn streams_large_searches_as_one_array_from_one_consistent_snapshot() {
                 Arc::new(row)
             })
             .collect();
-        let app = App::new(paths.clone(), Arc::new(Catalog::new(rows)), "38888".into());
+        let app = App::new(
+            paths.clone(),
+            Arc::new(Catalog::new(rows)),
+            Config::default().ports(),
+        );
         let res = get(&app.clone().router(), local("/search?query=pines")).await;
         app.catalog.send_replace(Arc::new(Catalog::default()));
         let array = data(res).await;

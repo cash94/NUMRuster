@@ -1,6 +1,10 @@
 # Скопируйте в config.yml и укажите оба ключа. Ключ Gemini также можно хранить в aig.key.
 host: http://rutor.info
 port: "38888"
+# Порт для доступа извне. Пароль httpspassword программа создаст и запишет сюда при первом запуске.
+httpsport: "8443"
+# Домен или внешний IP для бесплатного сертификата Let's Encrypt. Внешний порт 443 должен вести на httpsport.
+domain: ""
 useproxy: false
 proxy: ""
 tmdbtoken: ""

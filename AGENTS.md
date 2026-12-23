@@ -23,6 +23,7 @@ Building requires Rust 1.98+ and a C compiler. Cross-compilation tools are liste
 - `cargo bench --locked --bench catalog`: benchmark.
 - `./build.sh`: native release ZIP and checksum in `dist/`.
 - `./build-all.sh [PLATFORM...]`: binaries for all or the named platforms.
+- Pushing a `v*` tag that matches the version in `Cargo.toml` publishes a release through GitHub Actions.
 - `python3 scripts/smoke.py target/release/numruster`: smoke test over local TCP, after a release build.
 - `cargo run --locked -- --data-dir DIR --serve-only`: local server without background jobs.
 
@@ -46,7 +47,7 @@ The `tests/fixtures/*.go.json` files are reference outputs from NUMParser 1.12. 
 
 - Keep JSON field names, file names and compression formats compatible with NUMParser 1.12.
 - A failed job must leave the previously published release files intact.
-- Settings routes accept local connections only. Search and release files are public.
+- Settings routes accept connections from the local network only, or through the password-protected HTTPS port in `src/https/`, which never returns stored keys. Search and release files are public.
 - Never commit or log API keys or proxy credentials. `config.yml` and `aig.key` are ignored by Git.
 - Never open or modify the legacy database `db/numparser.db`.
 

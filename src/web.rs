@@ -1,6 +1,12 @@
-use crate::{config::Config, files::Paths, model::PublicRows, search::Catalog};
+use crate::{
+    config::{Config, Ports, is_lan_ip},
+    files::Paths,
+    https::Remote,
+    model::PublicRows,
+    search::Catalog,
+};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State, rejection::JsonRejection},
     http::{StatusCode, Uri, header},
@@ -10,11 +16,7 @@ use axum::{
 };
 use futures_util::{StreamExt, stream};
 use serde_json::json;
-use std::{
-    collections::HashMap,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::sync::{Mutex, Semaphore, watch};
 mod download;
 
@@ -26,17 +28,17 @@ const SETTINGS: &str = include_str!("../web/public/settings.html");
 pub struct App {
     pub paths: Paths,
     pub catalog: watch::Sender<Arc<Catalog>>,
-    pub port: String,
+    pub ports: Ports,
     saving: Arc<Mutex<()>>,
     searches: Arc<Semaphore>,
 }
 
 impl App {
-    pub fn new(paths: Paths, catalog: Arc<Catalog>, port: String) -> Self {
+    pub fn new(paths: Paths, catalog: Arc<Catalog>, ports: Ports) -> Self {
         Self {
             paths,
             catalog: watch::channel(catalog).0,
-            port,
+            ports,
             saving: Arc::default(),
             searches: Arc::new(Semaphore::new(
                 std::thread::available_parallelism()
@@ -47,12 +49,24 @@ impl App {
     }
 
     pub fn router(self) -> Router {
-        let admin = Router::new()
+        let admin = Self::admin().route_layer(middleware::from_fn(local_only));
+        self.routes(admin)
+    }
+
+    /// Routes for the HTTPS listener, which must check the password itself.
+    pub(crate) fn remote_routes(self) -> Router {
+        self.routes(Self::admin())
+    }
+
+    fn admin() -> Router<Self> {
+        Router::new()
             .route("/settings", get(|| async { Html(SETTINGS) }))
             .route("/settings/", get(|| async { Html(SETTINGS) }))
             .route("/api/settings", get(load).post(save))
             .layer(DefaultBodyLimit::max(64 * 1024))
-            .route_layer(middleware::from_fn(local_only));
+    }
+
+    fn routes(self, admin: Router<Self>) -> Router {
         Router::new()
             .merge(admin)
             .route("/", get(home))
@@ -67,12 +81,22 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"error":message}))).into_response()
 }
 
+/// Accept only names that public DNS cannot serve, so that a website cannot
+/// reach the settings by pointing its own domain at this server.
+fn is_lan_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    !name.contains('.')
+        || [".local", ".lan", ".home.arpa", ".internal"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
 fn is_local(request: &Request) -> bool {
     let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
         return false;
     };
     let headers = request.headers();
-    if !peer.ip().to_canonical().is_loopback()
+    if !is_lan_ip(peer.ip())
         || headers.keys().any(|k| {
             matches!(k.as_str(), "forwarded" | "x-real-ip")
                 || k.as_str().starts_with("x-forwarded-")
@@ -87,11 +111,7 @@ fn is_local(request: &Request) -> bool {
         return false;
     };
     let name = authority.host().trim_matches(['[', ']']);
-    if !name.eq_ignore_ascii_case("localhost")
-        && !name
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.to_canonical().is_loopback())
-    {
+    if !name.parse().map_or_else(|_| is_lan_name(name), is_lan_ip) {
         return false;
     }
     if let Some(origin) = headers.get(header::ORIGIN)
@@ -108,7 +128,7 @@ async fn local_only(request: Request, next: Next) -> Response {
     if !is_local(&request) {
         return error(
             StatusCode::FORBIDDEN,
-            "settings are only available on localhost",
+            "settings are only available from the local network",
         );
     }
     let mut response = next.run(request).await;
@@ -119,14 +139,14 @@ async fn local_only(request: Request, next: Next) -> Response {
 }
 
 async fn home(req: Request) -> Response {
-    if is_local(&req) {
+    const LINK: &str = r#"<a class="nav-button" href="/settings">Настройки</a>"#;
+    const LOGOUT: &str = r#"<form method="post" action="/logout" style="margin-left:8px"><button class="nav-button">Выйти</button></form>"#;
+    if req.extensions().get::<Remote>().is_some() {
+        Html(HOME.replace(LINK, &format!("{LINK}{LOGOUT}"))).into_response()
+    } else if is_local(&req) {
         Html(HOME).into_response()
     } else {
-        Html(HOME.replace(
-            r#"<a class="nav-button" href="/settings">Настройки</a>"#,
-            "",
-        ))
-        .into_response()
+        Html(HOME.replace(LINK, "")).into_response()
     }
 }
 
@@ -201,33 +221,50 @@ fn search_response(catalog: Arc<Catalog>, ids: Vec<u32>, host: String) -> Respon
         .into_response()
 }
 
-fn settings_response(port: &str, settings: Config) -> Response {
-    Json(json!({ "restart_required": port != settings.port, "settings": settings })).into_response()
+fn settings_response(ports: &Ports, mut settings: Config, remote: bool) -> Response {
+    if remote {
+        settings.hide_secrets();
+    }
+    Json(json!({ "restart_required": *ports != settings.ports(), "settings": settings }))
+        .into_response()
 }
 
-async fn load(State(app): State<App>) -> Response {
+async fn load(State(app): State<App>, remote: Option<Extension<Remote>>) -> Response {
     match Config::read(&app.paths.config) {
-        Ok(cfg) => settings_response(&app.port, cfg),
+        Ok(cfg) => settings_response(&app.ports, cfg, remote.is_some()),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "cannot read config.yml"),
     }
 }
 
-async fn save(State(app): State<App>, payload: Result<Json<Config>, JsonRejection>) -> Response {
+async fn save(
+    State(app): State<App>,
+    remote: Option<Extension<Remote>>,
+    payload: Result<Json<Config>, JsonRejection>,
+) -> Response {
     let Ok(Json(mut cfg)) = payload else {
         return error(StatusCode::BAD_REQUEST, "invalid settings payload");
     };
     cfg.normalize();
+    // Taken before reading, so that a parallel save cannot be lost.
+    let guard = app.saving.clone().lock_owned().await;
+    let Ok(current) = Config::read(&app.paths.config) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "cannot read config.yml");
+    };
+    if remote.is_some() {
+        cfg.restore_secrets(&current);
+    }
+    // The web interface can neither see nor change the password.
+    cfg.httpspassword = current.httpspassword;
     if let Err(err) = cfg
         .validate()
         .and_then(|_| cfg.clone().require_keys(&app.paths))
     {
         return error(StatusCode::BAD_REQUEST, &err.to_string());
     }
-    let guard = app.saving.lock_owned().await;
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
         match cfg.save(&app.paths.config) {
-            Ok(()) => settings_response(&app.port, cfg),
+            Ok(()) => settings_response(&app.ports, cfg, remote.is_some()),
             Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "cannot write config.yml"),
         }
     })

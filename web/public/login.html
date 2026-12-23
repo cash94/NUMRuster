@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width">
+    <link rel="icon" href="/img/favicon.ico">
+    <title>Вход в NUMRuster</title>
+    <link rel="stylesheet" type="text/css" href="/css/styles.css?v=16">
+</head>
+
+<body>
+<div id="page" class="settings-page">
+    <div id="settingsPanel">
+        <h2>Вход</h2>
+        <form method="post" action="/login">
+            <label class="settings-field">
+                <span>Пароль</span>
+                <input name="password" type="password" autocomplete="current-password" required autofocus>
+            </label>
+            <div class="settings-actions">
+                <button type="submit" class="primary-button">Войти</button>
+            </div>
+            <div class="settings-message error"><!-- message --></div>
+        </form>
+    </div>
+</div>
+</body>
+</html>

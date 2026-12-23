@@ -22,7 +22,9 @@ cargo bench --locked --bench catalog             # offline; NUMRUSTER_BENCH_ROWS
 python3 scripts/smoke.py target/release/numruster  # real TCP on 127.0.0.1, no external APIs
 ```
 
-Running the binary without a mode flag immediately starts all jobs against the live tracker, TMDB and Gemini, and spends API quota. For local work use `cargo run --locked -- --data-dir DIR --serve-only`, or `--check-config` to validate settings only. Every mode requires both API keys to be non-empty.
+Running the binary without a mode flag immediately starts all jobs against the live tracker, TMDB and Gemini, and spends API quota. For local work use `cargo run --locked -- --data-dir DIR --serve-only`, or `--check-config` to validate settings only. With `domain` set, `--serve-only` still requests a certificate. Every mode requires both API keys to be non-empty.
+
+Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed, or manually for an existing tag. The tag must equal `v` plus the version in `Cargo.toml`. The platform list comes from `build-all.sh --list`.
 
 ## Architecture
 
@@ -51,7 +53,9 @@ Key design points:
 
 - **Go compatibility:** output must match NUMParser 1.12. `tests/fixtures/*.go.json` are reference outputs from the Go version, so do not regenerate them from Rust output. Easily broken details are the PascalCase `Torrent` fields with `IMDBID` and `KPID`, `null` for missing `Names`, gzip for `/releases/*.json`, and raw DEFLATE for `rutor.ls`.
 - **Keep the last good release:** a failed or empty result must not replace a published file. Write through `files::atomic_write`.
-- **Settings are local-only:** `local_only` in `src/web.rs` checks peer, `Host`, `Origin` and forwarding headers, while search and releases are public. `host` appears in public output and must never contain credentials.
+- **Settings are for the local network only:** `local_only` in `src/web.rs` accepts loopback, private and link-local peers and checks `Host` (against DNS rebinding), `Origin` and forwarding headers, while search and releases are public. `host` appears in public output and must never contain credentials.
+- **HTTPS access from outside:** `src/https/` serves the same routes on a second port, 8443 by default. `guard` requires a session for everything except the login page and its assets, even for LAN peers, because routers can hide the real address. Settings sent there must go through `hide_secrets`. `httpspassword` is stored in `config.yml`, created on the first start, and no settings API may return or change it. The plain HTTP port must never accept the password.
+- **Certificates:** `src/https/certificate.rs` chooses between `--ssl-cert`, Let's Encrypt and self-signed. `acme.rs` passes the tls-alpn-01 challenge through `tls/challenge.pem`, so `--ssl-certgen` works while the server runs. Test ACME changes against Pebble with `ACME_DIRECTORY` and `ACME_CA_FILE`, never against production limits.
 - **Never log secrets:** transport errors are deliberately replaced with generic messages because URLs can include proxy credentials.
 - The legacy bbolt file `db/numparser.db` must never be opened or modified.
 

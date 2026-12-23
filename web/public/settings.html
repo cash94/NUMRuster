@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width">
     <link rel="icon" href="/img/favicon.ico">
 
-    <title>Настройки numParser</title>
+    <title>Настройки NUMRuster</title>
 
     <link rel="preload" href="https://fonts.googleapis.com/css?family=Rubik:300,400&display=auto" as="style">
     <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Rubik:300,400&display=auto">
@@ -33,6 +33,16 @@
                 <label class="settings-field">
                     <span>Порт веб-интерфейса</span>
                     <input name="port" type="number" min="1" max="65535" required>
+                </label>
+
+                <label class="settings-field">
+                    <span>Порт HTTPS (вход по паролю)</span>
+                    <input name="httpsport" type="number" min="1" max="65535" required>
+                </label>
+
+                <label class="settings-field">
+                    <span>Домен или внешний IP для Let's Encrypt</span>
+                    <input name="domain" type="text" placeholder="media.example.com">
                 </label>
 
                 <label class="settings-field settings-field-wide">
@@ -85,6 +95,8 @@
     function fillForm(settings) {
         form.elements.host.value = settings.host || ''
         form.elements.port.value = settings.port || ''
+        form.elements.httpsport.value = settings.httpsport || ''
+        form.elements.domain.value = settings.domain || ''
         form.elements.proxy.value = settings.proxy || ''
         form.elements.useproxy.checked = Boolean(settings.useproxy)
         form.elements.tmdbtoken.value = settings.tmdbtoken || ''
@@ -95,6 +107,8 @@
         return {
             host: form.elements.host.value.trim(),
             port: form.elements.port.value.trim(),
+            httpsport: form.elements.httpsport.value.trim(),
+            domain: form.elements.domain.value.trim(),
             proxy: form.elements.proxy.value.trim(),
             useproxy: form.elements.useproxy.checked,
             tmdbtoken: form.elements.tmdbtoken.value.trim(),
@@ -136,7 +150,7 @@
             }
             fillForm(data.settings)
             if (data.restart_required) {
-                showMessage('Сохранено. Новый порт применится после перезапуска numParser.', 'warning')
+                showMessage('Сохранено. Новый порт применится после перезапуска NUMRuster.', 'warning')
             } else {
                 showMessage('Сохранено.', 'success')
             }

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Start a throwaway HTTP server on loopback with scans disabled. No real API keys."""
+"""Start a throwaway HTTP and HTTPS server on loopback with scans disabled. No real API keys."""
 import http.client
 import json
 import os
 from pathlib import Path
+import re
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlencode
 
 
 def request(port, path, payload=None):
@@ -25,15 +28,55 @@ def request(port, path, payload=None):
         conn.close()
 
 
+def secure(port, path, body=None, headers=None, tls=ssl.TLSVersion.TLSv1_3):
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE  # self-signed, loopback only
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.maximum_version = tls
+    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=context)
+    try:
+        conn.request("GET" if body is None else "POST", path, body, headers or {})
+        res = conn.getresponse()
+        return res.status, res.getheader("Set-Cookie", ""), res.read()
+    finally:
+        conn.close()
+
+
+def check_https(port, password):
+    assert secure(port, "/api/settings")[0] == 401
+    assert secure(port, "/")[0] == 303
+    try:
+        secure(port, "/login", tls=ssl.TLSVersion.TLSv1_2)
+        raise AssertionError("TLS 1.2 accepted")
+    except ssl.SSLError:
+        pass
+    try:
+        status = request(port, "/login")[0]
+        raise AssertionError(f"plain HTTP accepted: {status}")
+    except (http.client.HTTPException, ConnectionError):
+        pass
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    assert secure(port, "/login", urlencode({"password": "wrong"}), form)[0] == 401
+    status, cookie, _ = secure(port, "/login", urlencode({"password": password}), form)
+    assert status == 303 and "Secure; HttpOnly" in cookie
+    status, _, payload = secure(port, "/api/settings", headers={"Cookie": cookie.split(";")[0]})
+    assert status == 200 and b"test-only" not in payload
+
+
 def smoke(exe):
     with tempfile.TemporaryDirectory(prefix="numruster-smoke-") as name:
         root = Path(name)
-        with socket.socket() as probe:
+        with socket.socket() as probe, socket.socket() as probe_https:
             probe.bind(("127.0.0.1", 0))
+            probe_https.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
+            https_port = probe_https.getsockname()[1]
         config = {
             "host": "http://fixture.invalid",
             "port": str(port),
+            "httpsport": str(https_port),
+            "domain": "",
             "proxy": "",
             "useproxy": False,
             "tmdbtoken": "Bearer test-only",
@@ -62,6 +105,12 @@ def smoke(exe):
             assert request(port, "/js/jquery.min.js")[0] == 200
             status, payload = request(port, "/api/settings")
             assert status == 200 and json.loads(payload)["settings"] == config
+            saved = (root / "config.yml").read_text(encoding="utf-8")
+            password = re.search(r'^httpspassword: "(.+)"$', saved, re.M)[1]
+            check_https(https_port, password)
+            printed = subprocess.run([str(exe), "--data-dir", str(root), "--new-password"],
+                                     env=env, check=True, capture_output=True, text=True)
+            check_https(https_port, printed.stdout.strip())
             config["port"] = str(38888 if port != 38888 else 38889)
             status, payload = request(port, "/api/settings", config)
             assert status == 200 and json.loads(payload)["restart_required"]
@@ -76,7 +125,8 @@ def smoke(exe):
                 proc.kill()
                 proc.wait()
                 raise
-        assert proc.returncode == 0, proc.returncode
+        # Windows has no SIGTERM: terminate() ends the process with code 1.
+        assert proc.returncode == (1 if os.name == "nt" else 0), proc.returncode
         print("NUMRuster loopback smoke test passed")
 
 

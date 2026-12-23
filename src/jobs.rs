@@ -1,6 +1,6 @@
 use crate::{
     collections,
-    config::{Config, Overrides},
+    config::{Config, Overrides, Ports},
     files::Paths,
     http::Http,
     releases::{Publisher, export},
@@ -111,12 +111,12 @@ async fn hook(paths: &Paths, script: &'static str) -> Result<()> {
 }
 
 impl Jobs {
-    pub fn open(paths: Paths, overrides: Overrides, port: String) -> Result<Self> {
+    pub fn open(paths: Paths, overrides: Overrides, ports: Ports) -> Result<Self> {
         let store = Arc::new(Store::open(&paths.db())?);
         let catalog = Arc::new(Catalog::new(store.load()?));
         tracing::info!(rows = catalog.rows.len(), "catalog ready");
         Ok(Self {
-            app: App::new(paths, catalog, port),
+            app: App::new(paths, catalog, ports),
             store,
             overrides,
         })

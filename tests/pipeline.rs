@@ -587,13 +587,17 @@ async fn skips_isolated_empty_pages_but_stops_and_resumes_at_an_outage() -> Resu
 #[tokio::test]
 async fn jobs_publish_consistent_search_snapshots_without_restarting() -> Result<()> {
     use numruster::{
-        config::Overrides,
+        config::{Config, Overrides},
         jobs::{Job, Jobs},
     };
 
     let root = tempfile::tempdir()?;
     let paths = Paths::new(root.path(), root.path());
-    let jobs = Jobs::open(paths.clone(), Overrides::default(), "38888".into())?;
+    let jobs = Jobs::open(
+        paths.clone(),
+        Overrides::default(),
+        Config::default().ports(),
+    )?;
     let initial = jobs.app.catalog.borrow().clone();
     let round = Arc::new(AtomicUsize::new(0));
     let seq = round.clone();
@@ -636,7 +640,7 @@ async fn jobs_publish_consistent_search_snapshots_without_restarting() -> Result
     assert_eq!(third.find("Trees")[0].imdb_id, "tt123");
     assert_eq!(third.rows.len(), 2);
     drop(jobs);
-    let reopened = Jobs::open(paths, Overrides::default(), "38888".into())?;
+    let reopened = Jobs::open(paths, Overrides::default(), Config::default().ports())?;
     assert_eq!(
         reopened.app.catalog.borrow().find("Trees")[0].imdb_id,
         "tt123"

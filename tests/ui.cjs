@@ -123,7 +123,7 @@ test('text fields remain text and unsafe link schemes are dropped', t => {
 })
 
 test('loads and saves a full settings payload and displays restart and error states', async t => {
-    const initial = { host: 'http://fixture.test', port: '38888', useproxy: false,
+    const initial = { host: 'http://fixture.test', port: '38888', httpsport: '8443', domain: 'media.example.com', useproxy: false,
         proxy: '', tmdbtoken: 'Bearer test', aigkey: 'test' }
     const posts = []
     const window = launch('settings', w => {
@@ -143,12 +143,14 @@ test('loads and saves a full settings payload and displays restart and error sta
     const form = window.document.getElementById('settingsForm')
     const message = window.document.getElementById('settingsMessage')
     assert.equal(form.elements.port.value, '38888')
+    assert.equal(form.elements.httpsport.value, '8443')
+    form.elements.httpsport.value = '9443'
     form.elements.port.value = '30000'
     form.elements.useproxy.checked = true
     const submit = () => form.dispatchEvent(new window.Event('submit', {cancelable:true}))
     submit()
     await tick()
-    assert.deepEqual(posts[0], {...initial, port:'30000', useproxy:true})
+    assert.deepEqual(posts[0], {...initial, port:'30000', httpsport:'9443', useproxy:true})
     assert.ok(message.classList.contains('warning'))
     submit()
     await tick()

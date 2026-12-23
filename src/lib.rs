@@ -7,6 +7,7 @@ pub mod cover;
 pub mod diagnostics;
 pub mod files;
 pub mod http;
+pub mod https;
 pub mod jobs;
 pub mod model;
 mod nic;
