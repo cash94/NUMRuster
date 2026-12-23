@@ -368,6 +368,56 @@ async fn failed_collections_keep_previous_versions_without_blocking_others() -> 
 }
 
 #[tokio::test]
+async fn skips_isolated_empty_pages_but_stops_and_resumes_at_an_outage() -> Result<()> {
+    // Category 1 has pages 0 to 9. Only the listed ones contain rows.
+    async fn run(filled: &'static [u32], store: &Arc<Store>) -> Result<(usize, usize)> {
+        let http = Http::with_transport(
+            "https://fixture.test",
+            Arc::new(Fake(move |req: &Request| {
+                let mut parts = req.url.path().split('/').skip(2);
+                let page: u32 = parts.next().unwrap().parse().unwrap();
+                if parts.next() != Some("1") {
+                    return html("<title>rutor.info</title><div id=index></div>");
+                }
+                if !filled.contains(&page) {
+                    return html(
+                        "<title>rutor.info</title><a href='/browse/9/1/0/0'></a><div id=index></div>",
+                    );
+                }
+                html(&format!(
+                    "<title>rutor.info</title><a href='/browse/9/1/0/0'></a><div id=index><table><tr>\
+                     <td>02 Янв 26</td><td><a href='magnet:?xt=urn:btih:{page}a'></a>\
+                     <a href='/torrent/{page}'>Film {page} (2026) WEB-DL</a></td>\
+                     <td>1 GB</td><td>1 2</td></tr></table></div>"
+                ))
+            })),
+        );
+        let report = scan(&http, store, &Catalog::new(store.load()?)).await?;
+        Ok((report.rows, report.failed))
+    }
+
+    let root = tempfile::tempdir()?;
+    let store = Arc::new(Store::open(&root.path().join("gap.sqlite3"))?);
+    assert_eq!(run(&[0, 1, 3, 4, 8, 9], &store).await?, (6, 0));
+    assert_eq!(store.resume_at("1")?, 0);
+
+    let store = Arc::new(Store::open(&root.path().join("outage.sqlite3"))?);
+    assert_eq!(run(&[0, 1, 9], &store).await?, (2, 1));
+    assert_eq!(store.resume_at("1")?, 2);
+    assert_eq!(
+        run(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], &store).await?,
+        (9, 0),
+        "page 0 is checked again, then the scan resumes at page 2"
+    );
+    assert_eq!(store.load()?.len(), 10);
+    assert_eq!(store.resume_at("1")?, 0);
+
+    let store = Arc::new(Store::open(&root.path().join("first.sqlite3"))?);
+    assert_eq!(run(&[1, 2, 3], &store).await?, (0, 1));
+    Ok(())
+}
+
+#[tokio::test]
 async fn jobs_publish_consistent_search_snapshots_without_restarting() -> Result<()> {
     use numruster::{
         config::Overrides,

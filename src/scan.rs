@@ -8,6 +8,10 @@ use anyhow::{Result, ensure};
 use futures_util::{StreamExt, stream};
 use std::{collections::HashSet, sync::Arc};
 
+/// The tracker permanently serves some pages without rows in the middle of a
+/// category. A longer run of them looks like an outage.
+const MAX_EMPTY_PAGES: u32 = 3;
+
 #[derive(Default, Debug)]
 pub struct ScanReport {
     pub pages: usize,
@@ -53,6 +57,7 @@ async fn category(
     let resume = store.resume_at(cat)?;
     let mut last = 0;
     let mut page = 0;
+    let mut empty = 0;
     while page <= last {
         let body = http.tracker(&format!("/browse/{page}/{cat}/0/0")).await?;
         let parsed = tokio::task::spawn_blocking(move || parser::page(&body, cat)).await??;
@@ -60,10 +65,20 @@ async fn category(
             last = parsed.last_page;
         }
         let count = parsed.items.len();
-        ensure!(
-            count > 0 || page == last,
-            "empty page {page} before last page {last}"
-        );
+        if count == 0 && page < last {
+            empty += 1;
+            ensure!(
+                page > 0 && empty <= MAX_EMPTY_PAGES,
+                "empty page {page} before last page {last}"
+            );
+            // Leave the cursor alone. Only a later page with rows may move it
+            // past the gap, so an outage resumes at the first empty page.
+            tracing::warn!(cat, page, last, "skipping empty tracker page");
+            report.pages += 1;
+            page += 1;
+            continue;
+        }
+        empty = 0;
         let all_known = parsed.items.iter().all(|t| known.contains(t.hash.as_str()));
         // Revisit the newest page, even on recovery. A previously committed
         // prefix is not evidence that the rest of the catalogue was scanned.
