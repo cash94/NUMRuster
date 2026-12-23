@@ -298,6 +298,7 @@ impl Http {
                 ?service,
                 attempt,
                 seconds,
+                error = %failure,
                 "request failed, retry scheduled"
             );
             tokio::time::sleep(Duration::from_secs(seconds)).await;

@@ -42,6 +42,29 @@ impl Image {
         })
     }
 
+    /// The final Gaussian blur of NUMParser, with sigma 0.5 and radius 2.
+    fn soften(&mut self) {
+        let weights: [f64; 3] = std::array::from_fn(|d| (-2. * (d * d) as f64).exp());
+        for (rows, cols, stride, step) in [(self.h, self.w, self.w, 1), (self.w, self.h, 1, self.w)]
+        {
+            let source = self.pixels.clone();
+            for i in 0..rows {
+                for j in 0..cols {
+                    let mut sum = [0.; 3];
+                    let mut total = 0.;
+                    for k in j.saturating_sub(2)..=(j + 2).min(cols - 1) {
+                        let weight = weights[j.abs_diff(k)];
+                        total += weight;
+                        for (out, value) in sum.iter_mut().zip(source[i * stride + k * step]) {
+                            *out += weight * value as f64;
+                        }
+                    }
+                    self.pixels[i * stride + j * step] = sum.map(|v| (v / total).round() as u8);
+                }
+            }
+        }
+    }
+
     fn blur(&mut self, radius: usize) {
         let mut buffer = vec![[0; 3]; self.pixels.len()];
         for (rows, cols, stride, step) in [(self.h, self.w, self.w, 1), (self.w, self.h, 1, self.w)]
@@ -128,13 +151,28 @@ pub fn render(posters: Vec<Vec<u8>>, backdrop: Option<Vec<u8>>) -> Result<Vec<u8
     for (layer, data) in posters.into_iter().enumerate().rev() {
         canvas.draw_card(Image::decode(data)?, layer, count);
     }
-    canvas.blur(1);
+    canvas.soften();
     canvas.png()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_blur_keeps_details_and_flat_areas() {
+        let mut dot = Image::new(5, 5);
+        dot.pixels[12] = [255; 3];
+        dot.soften();
+        assert_eq!(dot.pixels[12], [158; 3]);
+        for neighbor in [7, 11, 13, 17] {
+            assert_eq!(dot.pixels[neighbor], [21; 3]);
+        }
+        let mut flat = Image::new(3, 2);
+        flat.pixels.fill([90, 17, 255]);
+        flat.soften();
+        assert!(flat.pixels.iter().all(|p| *p == [90, 17, 255]));
+    }
 
     #[test]
     fn rejects_invalid_images_without_allocating_the_canvas() {
