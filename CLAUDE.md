@@ -1,0 +1,65 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+NUMRuster is a Rust port of the Go application NUMParser 1.12 for Linux x86_64. One process scrapes the Rutor tracker, matches torrents to TMDB, builds Gemini-generated film collections, and serves search plus release files over HTTP. `README.md` (in Russian) is the user-facing reference for settings, endpoints and schedules.
+
+`AGENTS.md` is the shorter, tool-neutral contributor guide. Keep the two files consistent when commands or conventions change.
+
+## Commands
+
+Requires Rust 1.98+, CMake, C/C++ compilers, Clang with libclang, Perl, and the system libraries `libsqlite3.so.0` and `libgd.so.3`.
+
+```bash
+cargo build --locked
+./scripts/check.sh                               # rustfmt, Clippy (-D warnings), tests, JS syntax, optional jsdom UI tests
+cargo test --locked --test pipeline              # one integration test file
+cargo test --locked --test pipeline full_scan    # one test by name substring
+cargo test --locked --lib store::                # unit tests of one module
+cargo bench --locked --bench catalog             # offline; NUMRUSTER_BENCH_ROWS sets the size
+./build.sh                                       # release ZIP and SHA-256 in dist/
+python3 scripts/smoke.py target/release/numruster  # real TCP on 127.0.0.1, no external APIs
+```
+
+Running the binary without a mode flag immediately starts all jobs against the live tracker, TMDB and Gemini, and spends API quota. For local work use `cargo run --locked -- --data-dir DIR --serve-only`, or `--check-config` to validate settings only. Every mode requires both API keys to be non-empty.
+
+## Architecture
+
+`main.rs` parses the CLI and opens `Jobs`, which owns the `Store` and the web `App`. The HTTP server and the scheduler run side by side in one `select!`; jobs themselves run strictly one after another.
+
+Data flow of a job (`Jobs::process` in `src/jobs.rs`):
+
+1. `scan.rs` (only `releases`) walks 11 tracker categories concurrently, with pages sequential within each. `parser/` turns HTML into `Torrent` rows, and `Store::save_page` commits each page together with its resume cursor.
+2. `Jobs::refresh` drains changed rows from the store and swaps in a new `Arc<Catalog>` through a `watch` channel.
+3. `releases::Publisher` selects rows from that snapshot, resolves them with `Tmdb::resolve`, and writes the release files. `collections.rs` adds the Gemini collections as another `impl Publisher`, with covers from `cover/`.
+4. A second refresh picks up newly discovered IDs, then `export::save_catalog` writes `rutor.ls`.
+
+Key design points:
+
+- **Search snapshot:** `Catalog` (`src/search.rs`) is an immutable in-memory inverted index over all rows. Search never queries SQLite.
+- **Change tracking:** `Store` relies on a TEMP table and triggers on its own connection, so writes made through any other connection never reach the running catalog.
+- **SQLite and GD are hand-written FFI** in `src/store/sqlite.rs` and `src/cover/codec.rs`. The SQLite wrapper accepts only static SQL and text parameters, and reads only the first column, which must be non-null text.
+- **TMDB matching:** `Tmdb::resolve` tries the cached match by hash, then the IMDb ID from the row or tracker page, then a title search within one year. It accepts only an unambiguous candidate. Cached entities are keyed by media kind and ID.
+- **Outbound HTTP:** everything goes through `Http` (`src/http.rs`), which owns retries and delegates to the `Transport` trait. The real transport, `Network`, adds per-service credentials. Proxies apply only to the tracker and TMDB.
+- **Configuration:** `config.yml` is read by a small custom parser for flat scalars, not a YAML library. Precedence is CLI, environment, file, defaults. Each job re-reads it, and each search re-reads the host; a port change needs a restart.
+- **Paths:** without `--data-dir`, config and `public/releases/` live in the working directory, while the database, `rutor.ls`, `collections.json`, `aig.key` and hook scripts live next to the executable (`Paths` in `src/files.rs`).
+- **Web assets:** `build.rs` embeds `web/public/{css,js,img}` and `src/web.rs` includes the HTML, so frontend edits need a rebuild. New asset file types need a MIME entry in `build.rs`.
+
+## Invariants
+
+- **Go compatibility:** output must match NUMParser 1.12. `tests/fixtures/*.go.json` are reference outputs from the Go version, so do not regenerate them from Rust output. Easily broken details are the PascalCase `Torrent` fields with `IMDBID` and `KPID`, `null` for missing `Names`, gzip for `/releases/*.json`, and raw DEFLATE for `rutor.ls`.
+- **Keep the last good release:** a failed or empty result must not replace a published file. Write through `files::atomic_write`.
+- **Settings are local-only:** `local_only` in `src/web.rs` checks peer, `Host`, `Origin` and forwarding headers, while search and releases are public. `host` appears in public output and must never contain credentials.
+- **Never log secrets:** transport errors are deliberately replaced with generic messages because URLs can include proxy credentials.
+- The legacy bbolt file `db/numparser.db` must never be opened or modified.
+
+## Tests
+
+Tests make no external requests. Integration tests inject `Fake` from `tests/common/mod.rs` through `Http::with_transport`; it maps a `Request` to a `Reply`, and handlers usually panic on unexpected paths. Retry tests use Tokio's paused clock.
+
+## Conventions
+
+- **Markdown:** use one top-level heading per document, title case for section headings, backticks for paths and commands, and two-space indents for nested lists. Check root files for trailing whitespace with `grep -n '[[:blank:]]$' ./*.md`; no output means none.
+- **Tests:** name them after observable behavior, such as `rejects_empty_input`, and cover boundary cases. Every bug fix needs a regression test that fails before the fix.
+- **Commits:** use short, imperative subjects such as `Document local setup`.
+- **Pull requests:** explain the change and its purpose, link related issues, and list the checks run with their results. Include screenshots for visible UI changes.

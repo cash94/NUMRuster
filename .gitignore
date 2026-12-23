@@ -1,0 +1,14 @@
+/target/
+/dist/
+/db/
+/public/releases/
+/rutor.ls
+/aig.key
+/collections.json
+/config.yml
+/proxy.list
+/proxy.sh
+/copy.sh
+.env
+*.profraw
+node_modules/

@@ -1,0 +1,42 @@
+[
+  {
+    "Title": "Ёлки / Pines (2026) WEB-DL 2160p HDR | D",
+    "Name": "Ёлки",
+    "Names": [
+      "Pines"
+    ],
+    "Categories": "Movie",
+    "Size": "4.2 GB",
+    "CreateDate": "2026-01-02T00:00:00Z",
+    "Tracker": "Rutor",
+    "Link": "/torrent/1",
+    "Year": 2026,
+    "Peer": 7,
+    "Seed": 15,
+    "Magnet": "magnet:?xt=urn:btih:ABC123\u0026dn=test",
+    "Hash": "abc123",
+    "IMDBID": "",
+    "KPID": "",
+    "VideoQuality": 301,
+    "AudioQuality": 300
+  },
+  {
+    "Title": "Снег и лёд (2025) BDRip 1080p HEVC | LostFilm",
+    "Name": "Снег и лёд",
+    "Names": null,
+    "Categories": "Movie",
+    "Size": "890 MB",
+    "CreateDate": "2025-12-31T00:00:00Z",
+    "Tracker": "Rutor",
+    "Link": "/torrent/2",
+    "Year": 2025,
+    "Peer": 3,
+    "Seed": 5,
+    "Magnet": "magnet:?xt=urn:btih:BA987",
+    "Hash": "ba987",
+    "IMDBID": "",
+    "KPID": "",
+    "VideoQuality": 202,
+    "AudioQuality": 203
+  }
+]

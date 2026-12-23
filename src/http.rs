@@ -1,0 +1,396 @@
+use crate::{
+    config::{Config, validate_proxy},
+    files::{Paths, optional_file},
+};
+use anyhow::{Context, Result, anyhow, ensure};
+use axum::http::HeaderValue;
+use futures_util::{StreamExt, future::BoxFuture};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use url::Url;
+use wreq::{Client, Proxy, redirect::Policy};
+
+const TMDB: &str = "https://api.themoviedb.org/3/";
+const DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
+
+fn model_url(model: &str) -> Result<Url> {
+    ensure!(
+        !model.is_empty()
+            && model
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_')),
+        "invalid GEMINI_MODEL name"
+    );
+    Ok(Url::parse(&format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    ))?)
+}
+
+fn secret(text: &str) -> Result<HeaderValue> {
+    let mut value = HeaderValue::from_str(text).context("invalid key header")?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+const BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Service {
+    Tracker,
+    Tmdb,
+    Gemini,
+    Image,
+}
+
+#[derive(Debug)]
+struct HttpStatus(Service, u16);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} HTTP {}", self.0, self.1)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+pub(crate) fn not_found(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref::<HttpStatus>(), Some(HttpStatus(_, 404)))
+}
+
+pub struct Request {
+    pub service: Service,
+    pub url: Url,
+    pub body: Option<Value>,
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+pub trait Transport: Send + Sync {
+    fn execute<'a>(&'a self, req: &'a Request) -> BoxFuture<'a, Result<Reply>>;
+}
+
+struct Network {
+    client: Client,
+    proxies: Vec<Proxy>,
+    next: AtomicUsize,
+    token: HeaderValue,
+    key: HeaderValue,
+}
+
+fn proxy_urls(cfg: &Config, list: &str) -> Result<Vec<String>> {
+    let mut urls = Vec::new();
+    if cfg.useproxy {
+        for entry in list
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        {
+            let url = if entry.contains("://") {
+                entry.to_owned()
+            } else {
+                format!("http://{}", entry.trim_start_matches('/'))
+            };
+            validate_proxy(&url)?;
+            urls.push(url);
+        }
+    }
+    if urls.is_empty() && !cfg.proxy.is_empty() {
+        urls.push(cfg.proxy.clone());
+    }
+    Ok(urls)
+}
+
+impl Network {
+    fn new(cfg: &Config, paths: &Paths) -> Result<Self> {
+        let list = if cfg.useproxy {
+            optional_file(&paths.state.join("proxy.list"))?
+        } else {
+            String::new()
+        };
+        let proxies = proxy_urls(cfg, &list)?
+            .into_iter()
+            .map(|url| Proxy::all(url).map_err(|_| anyhow!("invalid proxy URL")))
+            .collect::<Result<Vec<_>>>()?;
+        let mut builder = Client::builder();
+        if Url::parse(&cfg.host)?.host_str() == Some(crate::nic::HOST) {
+            builder = builder.dns_resolver(crate::nic::NicResolver::default());
+        }
+        let client = builder
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(20)
+            .gzip(true)
+            .user_agent(concat!("NUMRuster/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self {
+            client,
+            proxies,
+            next: AtomicUsize::new(0),
+            token: secret(&cfg.tmdbtoken)?,
+            key: secret(&cfg.aigkey)?,
+        })
+    }
+
+    fn prepare(&self, req: &Request) -> wreq::RequestBuilder {
+        let url = req.url.as_str();
+        let mut builder = match &req.body {
+            Some(data) => self.client.post(url).json(data),
+            None => self.client.get(url),
+        };
+        if !self.proxies.is_empty() && matches!(req.service, Service::Tracker | Service::Tmdb) {
+            let i = self.next.fetch_add(1, Ordering::Relaxed) % self.proxies.len();
+            builder = builder.proxy(self.proxies[i].clone());
+        }
+        match req.service {
+            Service::Tracker => builder
+                .timeout(Duration::from_secs(30))
+                .redirect(Policy::limited(5)),
+            Service::Tmdb => builder
+                .header("authorization", &self.token)
+                .header("accept", "application/json")
+                .redirect(Policy::none()),
+            Service::Gemini => builder
+                .header("x-goog-api-key", &self.key)
+                .redirect(Policy::none()),
+            Service::Image => builder
+                .timeout(Duration::from_secs(60))
+                .redirect(Policy::none()),
+        }
+    }
+
+    async fn send(&self, req: &Request) -> Result<Reply> {
+        let response = self.prepare(req).send().await.map_err(|err| {
+            if err.is_timeout() {
+                anyhow!("HTTP timeout")
+            } else {
+                anyhow!("HTTP request failed")
+            }
+        })?;
+        let status = response.status().as_u16();
+        let mut body = Vec::new();
+        if status == 200 {
+            ensure!(
+                response.content_length().unwrap_or(0) <= BODY_LIMIT as u64,
+                "HTTP response too large"
+            );
+            let mut stream = std::pin::pin!(response.bytes_stream());
+            while let Some(bytes) = stream.next().await {
+                let bytes = bytes.map_err(|_| anyhow!("HTTP body read failed"))?;
+                ensure!(
+                    body.len() + bytes.len() <= BODY_LIMIT,
+                    "uncompressed response too large"
+                );
+                body.extend_from_slice(&bytes);
+            }
+        }
+        Ok(Reply { status, body })
+    }
+}
+
+impl Transport for Network {
+    fn execute<'a>(&'a self, req: &'a Request) -> BoxFuture<'a, Result<Reply>> {
+        Box::pin(self.send(req))
+    }
+}
+
+#[derive(Clone)]
+pub struct Http {
+    pub host: String,
+    transport: Arc<dyn Transport>,
+    gemini: Url,
+}
+
+impl Http {
+    pub fn new(cfg: &Config, paths: &Paths) -> Result<Self> {
+        let mut http = Self::with_transport(&cfg.host, Arc::new(Network::new(cfg, paths)?));
+        if let Ok(name) = std::env::var("GEMINI_MODEL") {
+            http.gemini = model_url(name.trim())?;
+        }
+        Ok(http)
+    }
+
+    pub fn with_transport(host: &str, transport: Arc<dyn Transport>) -> Self {
+        Self {
+            host: host.trim_end_matches('/').to_owned(),
+            transport,
+            gemini: model_url(DEFAULT_MODEL).expect("valid model name"),
+        }
+    }
+
+    async fn fetch(&self, service: Service, url: Url, body: Option<Value>) -> Result<Vec<u8>> {
+        let req = Request { service, url, body };
+        let attempts = match service {
+            Service::Tracker => 10,
+            Service::Tmdb => 6,
+            Service::Image | Service::Gemini => 3,
+        };
+        for attempt in 1..=attempts {
+            let failure = match self.transport.execute(&req).await {
+                Ok(Reply { status: 200, body }) => return Ok(body),
+                Ok(Reply { status, .. }) if status == 429 || (500..=504).contains(&status) => {
+                    anyhow!("HTTP {status}")
+                }
+                Ok(Reply { status, .. }) => return Err(HttpStatus(service, status).into()),
+                Err(e) => e,
+            };
+            if attempt == attempts {
+                return Err(failure.context(format!("{service:?} after {attempt} attempts")));
+            }
+            let seconds = match service {
+                Service::Tracker if attempt > 5 => 600,
+                Service::Tracker => 60,
+                Service::Tmdb => 20,
+                _ => 5,
+            };
+            tracing::warn!(
+                ?service,
+                attempt,
+                seconds,
+                "request failed, retry scheduled"
+            );
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+        unreachable!()
+    }
+
+    pub async fn tracker(&self, link: &str) -> Result<String> {
+        let link = link.replace('\t', "%20");
+        let url = if link.starts_with("http://") || link.starts_with("https://") {
+            let url = Url::parse(&link)?;
+            ensure!(
+                url.origin() == Url::parse(&self.host)?.origin(),
+                "foreign tracker link"
+            );
+            url
+        } else {
+            Url::parse(&format!("{}/{}", self.host, link.trim_start_matches('/')))?
+        };
+        let bytes = self.fetch(Service::Tracker, url, None).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub async fn tmdb(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
+        let mut url = Url::parse(&format!("{TMDB}{path}"))?;
+        url.query_pairs_mut().extend_pairs(params);
+        let buf = self.fetch(Service::Tmdb, url, None).await?;
+        serde_json::from_slice(&buf).context("invalid TMDB response")
+    }
+
+    pub async fn generate(&self, text: &str) -> Result<String> {
+        let body = json!({"contents":[{"role":"user","parts":[{"text":text}]}]});
+        let bytes = self
+            .fetch(Service::Gemini, self.gemini.clone(), Some(body))
+            .await?;
+        let response: Value = serde_json::from_slice(&bytes)?;
+        let parts = response
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .context("empty Gemini response")?;
+        let value: String = parts
+            .iter()
+            .filter(|p| p["thought"] != true)
+            .filter_map(|v| v["text"].as_str())
+            .collect();
+        ensure!(!value.trim().is_empty(), "empty Gemini response");
+        Ok(value)
+    }
+
+    pub async fn image(&self, path: &str) -> Result<Vec<u8>> {
+        let url = Url::parse(path)?;
+        ensure!(
+            url.scheme() == "https" && url.host_str() == Some("image.tmdb.org"),
+            "unexpected image URL"
+        );
+        self.fetch(Service::Image, url, None).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_rotation_input_and_fallback() {
+        let mut cfg = Config {
+            proxy: "https://fallback.test:3128".into(),
+            useproxy: true,
+            ..Config::default()
+        };
+        assert_eq!(
+            proxy_urls(&cfg, "\nserver:80\n#x\n socks5h://test:1234\n").unwrap(),
+            ["http://server:80", "socks5h://test:1234"]
+        );
+        assert_eq!(proxy_urls(&cfg, "").unwrap(), [cfg.proxy.clone()]);
+        cfg.useproxy = false;
+        assert_eq!(proxy_urls(&cfg, "bad").unwrap(), [cfg.proxy.clone()]);
+        assert!(
+            proxy_urls(
+                &Config {
+                    useproxy: true,
+                    ..cfg
+                },
+                "file:///test"
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn isolates_credentials_and_constructs_real_requests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::new(dir.path(), dir.path());
+        let cfg = Config {
+            tmdbtoken: "Bearer test".into(),
+            aigkey: "key".into(),
+            proxy: "socks5h://user:pass@localhost:1080".into(),
+            ..Config::default()
+        };
+        let client = Network::new(&cfg, &paths)?;
+        for service in [
+            Service::Tracker,
+            Service::Tmdb,
+            Service::Gemini,
+            Service::Image,
+        ] {
+            let url = if service == Service::Gemini {
+                model_url(DEFAULT_MODEL)?
+            } else {
+                Url::parse("https://fixture.test/")?
+            };
+            let req = Request {
+                service,
+                url,
+                body: (service == Service::Gemini).then(|| json!({"contents":[]})),
+            };
+            let request = client.prepare(&req).build()?;
+            let hdrs = request.headers();
+            assert_eq!(
+                hdrs.get("authorization").map(HeaderValue::is_sensitive),
+                (service == Service::Tmdb).then_some(true)
+            );
+            assert_eq!(
+                hdrs.get("x-goog-api-key").map(HeaderValue::is_sensitive),
+                (service == Service::Gemini).then_some(true)
+            );
+            assert_eq!(
+                request.method().as_str(),
+                if service == Service::Gemini {
+                    "POST"
+                } else {
+                    "GET"
+                }
+            );
+        }
+        assert!(model_url("other/host").is_err());
+        Ok(())
+    }
+}

@@ -1,0 +1,7 @@
+# Скопируйте в config.yml и укажите оба ключа. Ключ Gemini также можно хранить в aig.key.
+host: http://rutor.info
+port: "38888"
+useproxy: false
+proxy: ""
+tmdbtoken: ""
+aigkey: ""

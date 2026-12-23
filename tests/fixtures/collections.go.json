@@ -1,0 +1,38 @@
+[
+    {
+        "name": "Зима",
+        "overview": "Зимние истории",
+        "parts": [
+            {
+                "id": 77,
+                "media_type": "movie",
+                "torrent": [
+                    {
+                        "name": "Ёлки",
+                        "date": "02.01.2026",
+                        "magnet": "magnet:?xt=urn:btih:ABC123&dn=test",
+                        "size": "4.2 GB",
+                        "upload": "15",
+                        "download": "7",
+                        "source": "Rutor",
+                        "link": "https://fixture.test/torrent/1",
+                        "quality": 301,
+                        "voice": 300
+                    }
+                ],
+                "genre_ids": [
+                    28,
+                    99
+                ],
+                "vote_average": 7.2,
+                "vote_count": 1234,
+                "countries": [
+                    "RU"
+                ],
+                "release_date": "01.01.2026"
+            }
+        ],
+        "poster_path": "",
+        "backdrop_path": ""
+    }
+]

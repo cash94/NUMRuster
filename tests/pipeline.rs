@@ -1,0 +1,490 @@
+mod common;
+
+use anyhow::Result;
+use common::{Fake, movie, ok};
+use flate2::read::{DeflateDecoder, GzDecoder};
+use numruster::{
+    files::Paths,
+    http::{Http, Reply, Request, Service},
+    model::Torrent,
+    releases::{Publisher, export},
+    scan::scan,
+    search::Catalog,
+    store::Store,
+    tmdb::{Kind, Tmdb},
+};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+fn html(text: &str) -> Reply {
+    Reply {
+        status: 200,
+        body: text.as_bytes().to_vec(),
+    }
+}
+
+fn read(path: &Path) -> Value {
+    serde_json::from_reader(GzDecoder::new(File::open(path).unwrap())).unwrap()
+}
+
+#[tokio::test]
+async fn full_scan_exports_go_compatible_catalog_and_release_files() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let paths = Paths::new(root.path(), root.path());
+    let store = Arc::new(Store::open(&paths.db())?);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let log = calls.clone();
+    let http = Http::with_transport(
+        "https://fixture.test/",
+        Arc::new(Fake(move |req: &Request| {
+            if req.service == Service::Tmdb {
+                log.fetch_add(1, Ordering::SeqCst);
+            }
+            match req.url.path() {
+                "/browse/0/1/0/0" => html(include_str!("fixtures/list.html")),
+                "/browse/1/1/0/0" => html("<title>rutor.info</title><div id=index></div>"),
+                p if p.starts_with("/browse/0/") => {
+                    html("<title>rutor.info</title><div id=index></div>")
+                }
+                "/torrent/1" => html(
+                    "<table id=details><a href='https://www.imdb.com/title/tt123/'></a><a href='https://www.kinopoisk.ru/film/99/'></a></table>",
+                ),
+                "/torrent/2" => html("<table id=details></table>"),
+                "/3/find/tt123" => ok(json!({"movie_results":[{"id":77}]})),
+                "/3/movie/77" => ok(movie()),
+                "/3/movie/77/alternative_titles" => ok(json!({"titles":[{"title":"Pines"}]})),
+                "/3/search/movie" => ok(json!({"results":[], "total_pages":1})),
+                "/3/movie/top_rated" => ok(json!({"results":[movie()],"total_pages":1})),
+                path => panic!("unexpected request {path}"),
+            }
+        })),
+    );
+    let report = scan(&http, &store, &Catalog::default()).await?;
+    assert_eq!((report.rows, report.pages, report.failed), (2, 12, 0));
+    let catalog = Arc::new(Catalog::new(store.load()?));
+    let incremental = scan(&http, &store, &catalog).await?;
+    assert_eq!((incremental.rows, incremental.pages), (2, 11));
+    assert_eq!(store.load()?.len(), 2);
+    let tmdb = Tmdb {
+        http,
+        store: store.clone(),
+    };
+    let publisher = Publisher {
+        paths: paths.clone(),
+        tmdb,
+        catalog: catalog.clone(),
+    };
+    publisher.recent(2026).await?;
+    publisher.years(2026).await?;
+    publisher.legends().await?;
+    let mut expected: Value = serde_json::from_str(include_str!("fixtures/movies.go.json"))?;
+    for name in [
+        "movies_id.json",
+        "4k_id.json",
+        "movies_id_2026.json",
+        "legends_id.json",
+    ] {
+        let data = read(&paths.releases.join(name));
+        expected["date"] = data["date"].clone();
+        expected["time"] = data["time"].clone();
+        assert_eq!(data, expected, "{name}");
+    }
+    assert!(!paths.releases.join("movies_id_2025.json").exists());
+    let catalog = Catalog::new(store.load()?);
+    let first = catalog.find("Pines")[0];
+    assert_eq!(first.imdb_id, "tt123");
+    assert_eq!(first.kp_id, "99");
+    let count = calls.load(Ordering::SeqCst);
+    assert_eq!(
+        publisher
+            .tmdb
+            .resolve(Kind::Movie, first)
+            .await?
+            .unwrap()
+            .id,
+        77
+    );
+    assert_eq!(count, calls.load(Ordering::SeqCst));
+    export::save_catalog(&paths, &catalog, "https://fixture.test")?;
+    let source = paths.state.join("rutor.ls");
+    let copy = paths.releases.join("rutor.ls");
+    assert_eq!(fs::read(&source)?, fs::read(&copy)?);
+    let all: Vec<Torrent> = serde_json::from_reader(DeflateDecoder::new(File::open(copy)?))?;
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].link, "https://fixture.test/torrent/1");
+    assert_eq!(all[0].imdb_id, "tt123");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_only_transient_errors_and_never_requests_foreign_details() -> Result<()> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let log = count.clone();
+    let client = Http::with_transport(
+        "https://fixture.test",
+        Arc::new(Fake(move |req: &Request| {
+            let i = log.fetch_add(1, Ordering::SeqCst);
+            if req.url.path() == "/missing" {
+                return Reply {
+                    status: 404,
+                    body: vec![],
+                };
+            }
+            if i == 0 {
+                return Reply {
+                    status: 429,
+                    body: vec![],
+                };
+            }
+            html("ok")
+        })),
+    );
+    assert_eq!(client.tracker("/").await?, "ok");
+    assert!(client.tracker("/missing").await.is_err());
+    assert!(client.tracker("https://other.test/").await.is_err());
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tv_alias_search_stays_in_tv_and_disambiguates_by_year() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Arc::new(Store::open(&root.path().join("db.sqlite3"))?);
+    let row = Torrent {
+        title: "Мир / World (2020)".into(),
+        name: "Мир".into(),
+        names: Some(vec!["World".into()]),
+        hash: "x".into(),
+        link: "/torrent/x".into(),
+        year: 2020,
+        ..Torrent::default()
+    };
+    store.merge(std::slice::from_ref(&row))?;
+    let http = Http::with_transport(
+        "https://fixture.test",
+        Arc::new(Fake(|req: &Request| {
+            if req.service == Service::Tracker {
+                return html("");
+            }
+            assert_eq!(req.url.path(), "/3/search/tv");
+            let args: std::collections::HashMap<_, _> = req.url.query_pairs().collect();
+            if args["query"] == "Мир" {
+                return ok(json!({"results":[]}));
+            }
+            assert_eq!(args["query"], "World");
+            match &*args["page"] {
+                "1" => {
+                    ok(json!({"total_pages":2,"results":[{"id":3,"first_air_date":"1998-01-01"}]}))
+                }
+                _ => ok(
+                    json!({"total_pages":2,"results":[{"id":4,"name":"Мир","original_name":"World","first_air_date":"2019-01-01"}]}),
+                ),
+            }
+        })),
+    );
+    let tmdb = Tmdb { http, store };
+    assert_eq!(tmdb.resolve(Kind::Tv, &row).await?.unwrap().id, 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn generates_fifty_collections_rotates_and_preserves_last_good_file() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let paths = Paths::new(root.path(), root.path());
+    let store = Arc::new(Store::open(&paths.db())?);
+    let rows: Vec<Torrent> = serde_json::from_str(include_str!("fixtures/list.go.json"))?;
+    store.merge(&rows)?;
+    let catalog = Arc::new(Catalog::new(store.load()?));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let log = calls.clone();
+    let http = Http::with_transport(
+        "https://fixture.test",
+        Arc::new(Fake(move |req: &Request| match req.service {
+            Service::Gemini => {
+                log.fetch_add(1, Ordering::SeqCst);
+                let text = req.body.as_ref().unwrap()["contents"][0]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap();
+                let answer = if text.starts_with("Ответь только JSON") {
+                    if text.contains("50 уникальных") {
+                        let mut batch = vec![
+                            json!({"Title":"Зима","Overview":"Зимние истории","Prompt":"Зимняя тема"}),
+                        ];
+                        for i in 1..50 {
+                            batch.push(json!({"Title":format!("Тема {i}"), "Overview":"Описание", "Prompt":"Другое"}));
+                        }
+                        serde_json::to_string(&batch).unwrap()
+                    } else {
+                        json!([{"Title":"Новая тема","Overview":"Описание","Prompt":"Другое"}])
+                            .to_string()
+                    }
+                } else if text.ends_with("Зимняя тема") {
+                    "Pines (2026)".into()
+                } else {
+                    "No match (2000)".into()
+                };
+                ok(json!({"candidates":[{"content":{"parts":[{"text":answer}]}}]}))
+            }
+            Service::Tmdb => {
+                if req
+                    .url
+                    .query_pairs()
+                    .any(|(k, v)| k == "query" && v == "Pines")
+                {
+                    ok(json!({"results":[movie()]}))
+                } else {
+                    ok(json!({"results":[]}))
+                }
+            }
+            _ => panic!("unexpected request"),
+        })),
+    );
+    let mut publisher = Publisher {
+        paths: paths.clone(),
+        tmdb: Tmdb { http, store },
+        catalog,
+    };
+    publisher.collections().await?;
+    let config = paths.state.join("collections.json");
+    let release = paths.releases.join("colls_movie_ai.json");
+    let expected: Value = serde_json::from_str(include_str!("fixtures/collections.go.json"))?;
+    assert_eq!(read(&release), expected);
+    let mut state: Value = serde_json::from_slice(&fs::read(&config)?)?;
+    assert_eq!(state["Collections"].as_array().unwrap().len(), 50);
+    assert_eq!(calls.load(Ordering::SeqCst), 51);
+    publisher.collections().await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 51);
+    state["LastUpdated"] = json!("2001-01-01T00:00:00Z");
+    fs::write(&config, state.to_string())?;
+    publisher.collections().await?;
+    let updated: Value = serde_json::from_slice(&fs::read(&config)?)?;
+    assert_eq!(updated["Collections"][0]["Title"], "Новая тема");
+    assert_eq!(updated["Collections"][1]["Title"], "Зима");
+    assert_eq!(updated["Collections"].as_array().unwrap().len(), 50);
+    fs::write(&config, state.to_string())?;
+    let old = fs::read(&release)?;
+    publisher.tmdb.http = Http::with_transport(
+        "https://fixture.test",
+        Arc::new(Fake(|_: &Request| ok(json!({"candidates":[]})))),
+    );
+    assert!(publisher.collections().await.is_err());
+    assert_eq!(fs::read(&release)?, old);
+    assert_eq!(fs::read_to_string(&config)?, state.to_string());
+    Ok(())
+}
+
+#[tokio::test]
+async fn jobs_publish_consistent_search_snapshots_without_restarting() -> Result<()> {
+    use numruster::{
+        config::Overrides,
+        jobs::{Job, Jobs},
+    };
+
+    let root = tempfile::tempdir()?;
+    let paths = Paths::new(root.path(), root.path());
+    let jobs = Jobs::open(paths.clone(), Overrides::default(), "38888".into())?;
+    let initial = jobs.app.catalog.borrow().clone();
+    let round = Arc::new(AtomicUsize::new(0));
+    let seq = round.clone();
+    let http = Http::with_transport(
+        "https://fixture.test",
+        Arc::new(Fake(move |r: &Request| match r.url.path() {
+            "/browse/0/1/0/0" => {
+                let data = include_str!("fixtures/list.html");
+                match seq.fetch_add(1, Ordering::SeqCst) {
+                    0 => html(data),
+                    1 => html(&data.replace("<b>15</b>", "<b>38</b>")),
+                    _ => html(&data.replace("Pines", "Trees")),
+                }
+            }
+            p if p.starts_with("/browse/") => html("<title>rutor.info</title><div id=index></div>"),
+            "/torrent/1" => {
+                html("<table id=details><a href='https://www.imdb.com/title/tt123/'></a></table>")
+            }
+            "/torrent/2" => html("<table id=details></table>"),
+            "/3/find/tt123" => ok(json!({"movie_results":[{"id":77}]})),
+            "/3/movie/77" => ok(movie()),
+            "/3/movie/77/alternative_titles" => ok(json!({"titles":[]})),
+            "/3/search/movie" => ok(json!({"results":[]})),
+            path => panic!("unexpected request {path}"),
+        })),
+    );
+    jobs.process(Job::Releases, http.clone()).await?;
+    let first = jobs.app.catalog.borrow().clone();
+    assert!(initial.rows.is_empty());
+    assert_eq!(first.find("pines")[0].imdb_id, "tt123");
+    assert_eq!(first.find("pines")[0].seed, 15);
+    jobs.process(Job::Releases, http.clone()).await?;
+    let second = jobs.app.catalog.borrow().clone();
+    assert_eq!(first.find("Pines")[0].seed, 15);
+    assert_eq!(second.find("Pines")[0].seed, 38);
+    assert_eq!(second.find("Pines")[0].imdb_id, "tt123");
+    jobs.process(Job::Releases, http).await?;
+    let third = jobs.app.catalog.borrow().clone();
+    assert!(third.find("Pines").is_empty());
+    assert_eq!(third.find("Trees")[0].imdb_id, "tt123");
+    assert_eq!(third.rows.len(), 2);
+    drop(jobs);
+    let reopened = Jobs::open(paths, Overrides::default(), "38888".into())?;
+    assert_eq!(
+        reopened.app.catalog.borrow().find("Trees")[0].imdb_id,
+        "tt123"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restarts_interrupted_initial_scan_without_skipping_older_pages() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("resume.sqlite3");
+    let page = include_str!("fixtures/list.html");
+    let second = page
+        .replace("ABC123", "ABC999")
+        .replace("/torrent/1", "/torrent/3");
+    let transport = |recover: bool| {
+        let second = second.clone();
+        Http::with_transport(
+            "https://fixture.test",
+            Arc::new(Fake(move |r: &Request| match r.url.path() {
+                "/browse/0/1/0/0" => html(page),
+                "/browse/1/1/0/0" if recover => html(&second),
+                "/browse/1/1/0/0" => Reply {
+                    status: 404,
+                    body: vec![],
+                },
+                _ => html("<title>rutor.info</title><div id=index></div>"),
+            })),
+        )
+    };
+    {
+        let store = Arc::new(Store::open(&path)?);
+        let report = scan(&transport(false), &store, &Catalog::default()).await?;
+        assert_eq!(report.failed, 1);
+        assert_eq!(store.resume_at("1")?, 1);
+        assert_eq!(store.load()?.len(), 2);
+    }
+    let store = Arc::new(Store::open(&path)?);
+    let previous = Catalog::new(store.load()?);
+    let report = scan(&transport(true), &store, &previous).await?;
+    assert_eq!((report.failed, report.pages), (0, 12));
+    assert_eq!(store.resume_at("1")?, 0);
+    assert_eq!(store.load()?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn exports_every_release_group_and_prefers_best_version_on_same_day() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = Paths::new(dir.path(), dir.path());
+    let store = Arc::new(Store::open(&paths.db())?);
+    let cases = [
+        ("Movie", Kind::Movie, "movies_id.json"),
+        ("Series", Kind::Tv, "tv_id.json"),
+        ("CartoonMovie", Kind::Movie, "cartoons_id.json"),
+        ("CartoonSeries", Kind::Tv, "cartoons_tv_id.json"),
+        ("Anime", Kind::Tv, "anime_id.json"),
+    ];
+    for (category, kind, _) in cases {
+        let mut item = movie();
+        item["genre_ids"] = json!([]);
+        item["vote_count"] = json!(0);
+        let entity = numruster::tmdb::Entity::parse(kind, &item).unwrap();
+        store.cache(kind.name(), 77, "", &serde_json::to_value(&entity)?)?;
+        for quality in [200, 308] {
+            let hash = format!("{category}{quality}");
+            let row = Torrent {
+                name: "Ёлки".into(),
+                title: format!("Ёлки (2026) {quality}"),
+                year: 2026,
+                categories: category.into(),
+                hash: hash.clone(),
+                link: format!("/torrent/{hash}"),
+                video_quality: quality,
+                create_date: "2026-01-13T00:00:00Z".into(),
+                ..Torrent::default()
+            };
+            store.merge(&[row])?;
+            store.associate(&hash, kind.name(), 77)?;
+        }
+    }
+    let catalog = Arc::new(Catalog::new(store.load()?));
+    let http = Http::with_transport(
+        "https://fixture.test",
+        Arc::new(Fake(|_: &Request| -> Reply {
+            panic!("unexpected cache miss")
+        })),
+    );
+    let publisher = Publisher {
+        paths: paths.clone(),
+        catalog,
+        tmdb: Tmdb { http, store },
+    };
+    publisher.recent(2026).await?;
+    for (_, kind, file) in cases
+        .into_iter()
+        .chain([("Movie", Kind::Movie, "4k_id.json")])
+    {
+        let data = read(&paths.releases.join(file));
+        assert_eq!(data["items"].as_array().unwrap().len(), 1);
+        let item = &data["items"][0];
+        assert_eq!(item["media_type"], kind.name());
+        assert!(item.get("genre_ids").is_none());
+        assert!(item.get("vote_count").is_none());
+        assert_eq!(item["torrent"][0]["quality"], 308);
+        assert!(item["torrent"][0].get("voice").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_external_id_falls_back_to_title_but_unauthorized_keeps_good_release() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let paths = Paths::new(root.path(), root.path());
+    let store = Arc::new(Store::open(&paths.db())?);
+    let mut row: Torrent =
+        serde_json::from_str::<Vec<Torrent>>(include_str!("fixtures/list.go.json"))?.remove(0);
+    row.imdb_id = "tt999".into();
+    store.merge(&[row])?;
+    let catalog = Arc::new(Catalog::new(store.load()?));
+    let failed = Http::with_transport(
+        "https://fixture.test",
+        Arc::new(Fake(|_: &Request| Reply {
+            status: 401,
+            body: vec![],
+        })),
+    );
+    let mut publisher = Publisher {
+        paths: paths.clone(),
+        catalog,
+        tmdb: Tmdb {
+            http: failed,
+            store,
+        },
+    };
+    fs::create_dir_all(&paths.releases)?;
+    let release = paths.releases.join("movies_id.json");
+    fs::write(&release, "last-good")?;
+    assert!(publisher.recent(2026).await.is_err());
+    assert_eq!(fs::read_to_string(&release)?, "last-good");
+    publisher.tmdb.http = Http::with_transport(
+        "https://fixture.test",
+        Arc::new(Fake(|req: &Request| match req.url.path() {
+            "/3/find/tt999" => Reply {
+                status: 404,
+                body: vec![],
+            },
+            "/3/search/movie" => ok(json!({"results":[movie()]})),
+            p => panic!("unexpected path {p}"),
+        })),
+    );
+    publisher.recent(2026).await?;
+    assert_eq!(read(&release)["items"][0]["id"], 77);
+    Ok(())
+}

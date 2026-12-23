@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+
+<head>
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8"/>
+    <meta name="viewport" content="width=device-width">
+    <link rel="icon" href="/img/favicon.ico">
+
+    <title>Поиск торрентов</title>
+
+    <link rel="preload" href="https://fonts.googleapis.com/css?family=Rubik:300,400&display=auto" as="style">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Rubik:300,400&display=auto">
+
+    <link rel="stylesheet" type="text/css" href="/css/icheck-material.css?v=5">
+    <link rel="stylesheet" type="text/css" href="/css/microtip.min.css?v=1">
+    <link rel="stylesheet" type="text/css" href="/css/styles.css?v=16" />
+
+    <script src="/js/jquery.min.js"></script>
+    <script src="/js/jquery.quicksearch.min.js?v=3"></script>
+    <script src="/js/script.js?v=8"></script>
+
+</head>
+
+<body>
+
+
+<div id="page">
+    <div class="topbar">
+        <a class="nav-button" href="/settings">Настройки</a>
+    </div>
+
+    <div class="logo">
+        <!--<img src="/img/logo.svg" class="logo-icon" />-->
+    </div>
+
+    <div id="searchForm">
+        <form id="search" action="/">
+            <fieldset>
+                <div class="search-line-field">
+                    <input name="s" id="s" type="text" placeholder="Веном 2" value=""/>
+
+                    <input type="submit" value="найти" id="submitButton" />
+                </div>
+            </fieldset>
+        </form>
+
+        <div id="filter">
+            <div class="filter-container">
+                <div class="w2">
+                    <div class="filter-label">Уточнить</div>
+                    <input name="refine" placeholder="Например BDRip, WEB-DL, США" />
+                </div>
+
+                <div class="w2">
+                    <div class="filter-label">Исключить</div>
+                    <input name="exclude" placeholder="Например HEVC" />
+                </div>
+
+                <div class="w4">
+                    <div class="filter-label">Качество</div>
+                    <select name="quality"></select>
+                </div>
+				<div class="w4">
+                    <div class="filter-label">Тип видео</div>
+                    <select name="type">
+                        <option value="">Любое</option>
+                        <option value="sdr">SDR</option>
+                        <option value="hdr">HDR</option>
+                    </select>
+                </div>
+				<div class="w4">
+                    <div class="filter-label">Озвучка</div>
+                    <select name="voice"></select>
+                </div>
+                <div class="w4" style="display: none">
+                    <div class="filter-label">Сезон</div>
+                    <select name="season"></select>
+                </div>
+
+                <div class="w4" style="display: none">
+                    <div class="filter-label">Категория</div>
+                    <select name="category"></select>
+                </div>
+
+                <div class="w4">
+                    <div class="filter-label">Трекер</div>
+                    <select name="tracker"></select>
+                </div>
+                <div class="w4" style="display: none">
+                    <div class="filter-label">Год</div>
+                    <select name="year"></select>
+                </div>
+                <div class="w4" style="display: none">
+                    <button class="filter-button">Сбросить фильтр</button>
+                </div>
+            </div>
+        </div>
+
+        <div id="searchInContainer">
+            <div class="icheck-material-cyan">
+                <input type="radio" name="sort" value="sid" id="sortSeeders" checked />
+                <label for="sortSeeders"> по сидам</label>
+            </div>
+
+            <div class="icheck-material-cyan">
+                <input type="radio" name="sort" value="size" id="sortSize"  />
+                <label for="sortSize"> по размеру</label>
+            </div>
+
+            <div class="icheck-material-cyan">
+                <input type="radio" name="sort" value="date" id="sortDate"  />
+                <label for="sortDate"> по дате</label>
+            </div>
+
+            <div class="icheck-material-cyan" style="margin-left: auto; display: none;">
+                <input type="checkbox" name="exact" id="exactSearch" >
+                <label for="exactSearch" id="exactLabel" >Точный поиск</label>
+            </div>
+        </div>
+
+    </div>
+
+
+    <div id="resultsDiv" class="">
+
+        <div class="webResult item">
+            <p><a rel="nofollow"><b></b> </a></p>
+            <div class="h2">
+                <!--noindex-->
+                <a rel="nofollow">tracer</a>
+                <!--/noindex-->
+                <span class="webResultTitle">
+                    <span class="size">1.00&nbsp;GB</span>
+                    <span class="date">2000-01-01</span>
+                    <span class="seeders">⬆ 1</span>
+                    <span class="leechers">⬇ 1</span>
+
+                    <span class="magnet">
+                        <a class="magneto ut-download-url" href=""></a>
+                    </span>
+                </span>
+            </div>
+        </div>
+
+    </div>
+
+    <div id="empty" class="msg">Введите название фильма или сериала для поиска.</div>
+    <div id="noresults" class="msg">По вашему запросу ничего не найдено.</div>
+    <div id="loading" class="msg">Поиск... ожидайте результатов.</div>
+
+    <script>
+        const content = $('#resultsDiv'),
+            empty   = $('#empty'),
+            loading = $('#loading'),
+            noresults = $('#noresults'),
+            input   = $('#s'),
+            filrt   = $('#filter')
+
+        let results = []
+        let filtred = []
+        let searchNumber = 0
+        let activeRequest
+        let renderNumber = 0
+
+        let filter_search = {
+            voice: [],
+            tracker: []
+        }
+
+        function safeHref(value, allowMagnet){
+            const href = (value || '').toString().trim()
+            if(href.indexOf('/') === 0 || href.indexOf('http://') === 0 || href.indexOf('https://') === 0) return href
+            if(allowMagnet && href.indexOf('magnet:') === 0) return href
+            return '#'
+        }
+
+        function appendInfoRow(container, label, value){
+            const row = $('<div></div>')
+            row.append($('<span></span>').text(label))
+            row.append($('<div></div>').text(value || '---'))
+            container.append(row)
+        }
+
+        const videoQualityLabels = {
+            0: 'Ниже 720p',
+            100: 'WEB-DL 720p',
+            101: 'BDRip 720p',
+            102: 'BDRip 720p HEVC',
+            200: 'WEB-DL 1080p',
+            201: 'BDRip 1080p',
+            202: 'BDRip 1080p HEVC',
+            203: 'BDRemux 1080p',
+            300: 'WEB-DL 2160p SDR',
+            301: 'WEB-DL 2160p HDR',
+            302: 'WEB-DL 2160p Dolby Vision',
+            303: 'BDRip 2160p SDR',
+            304: 'BDRip 2160p HDR',
+            305: 'BDRip 2160p Dolby Vision',
+            306: 'UHD BDRemux 2160p SDR',
+            307: 'UHD BDRemux 2160p HDR',
+            308: 'UHD BDRemux 2160p Dolby Vision'
+        }
+
+        const audioQualityLabels = {
+            0: 'Не определена',
+            1: 'Авторская',
+            100: 'Любительская одноголосая',
+            101: 'Любительская двухголосая',
+            102: 'Любительская многоголосая',
+            103: 'Любительская студия',
+            200: 'Профессиональная одноголосая',
+            201: 'Профессиональная двухголосая',
+            202: 'Профессиональная многоголосая',
+            203: 'Профессиональная студия',
+            300: 'Дублированная',
+            301: 'Лицензия'
+        }
+
+        function videoQualityLabel(code){
+            return videoQualityLabels[Number(code)] || String(code)
+        }
+
+        function audioQualityLabel(code){
+            return audioQualityLabels[Number(code)] || String(code)
+        }
+
+        function parseSizeBytes(value){
+            const text = (value || '').toString().replace(/\u00a0/g, ' ').replace(',', '.').trim()
+            const match = text.match(/([\d.]+)\s*([kmgt]?i?b|[кмгт]?б)/i)
+            if(!match) return 0
+
+            const amount = parseFloat(match[1])
+            if(!Number.isFinite(amount)) return 0
+
+            const unit = match[2].toLowerCase()
+            const multipliers = {
+                b: 1,
+                kb: 1024,
+                kib: 1024,
+                mb: 1024 ** 2,
+                mib: 1024 ** 2,
+                gb: 1024 ** 3,
+                gib: 1024 ** 3,
+                tb: 1024 ** 4,
+                tib: 1024 ** 4,
+                'б': 1,
+                'кб': 1024,
+                'мб': 1024 ** 2,
+                'гб': 1024 ** 3,
+                'тб': 1024 ** 4
+            }
+
+            return amount * (multipliers[unit] || 1)
+        }
+
+        function sortValue(element, key){
+            if(key === 'sid') return Number(element.Seed) || 0
+            if(key === 'size') return parseSizeBytes(element.Size)
+            if(key === 'date') return Number(element.date) || 0
+            return 0
+        }
+
+        function trackerIconName(tracker){
+            const normalized = (tracker || '').toString().toLowerCase().replace(/[^a-z0-9а-яё]/g, '')
+            const aliases = {
+                'nnmclub': 'nnmclub',
+                'nnm': 'nnmclub',
+                'rutrackerorg': 'rutracker',
+                'rutracker': 'rutracker',
+                'torrentby': 'torrentby',
+                'torrent': 'torrentby'
+            }
+
+            return aliases[normalized] || normalized
+        }
+
+        function sort(){
+            content.empty()
+
+            const key = window.localStorage.getItem('sort') || 'sid'
+
+            filtred.sort((c,b)=>{
+                const cv = sortValue(c, key)
+                const bv = sortValue(b, key)
+
+                if(cv < bv) return 1
+                if(cv > bv) return -1
+                return 0
+            })
+
+            const current = ++renderNumber
+            let offset = 0
+            function drawBatch(){
+                if (renderNumber !== current) return
+                const end = Math.min(filtred.length, offset + 75)
+                const batch = document.createDocumentFragment()
+                while (offset < end) batch.appendChild(resultElement(filtred[offset++]))
+                content.append(batch)
+                if (offset < filtred.length) window.requestAnimationFrame(drawBatch)
+            }
+            drawBatch()
+        }
+
+        function resultElement(elem){
+            const item = $('<div class="webResult item"></div>')
+            const title = $('<p></p>')
+            const titleLink = $('<a target="_blank"></a>')
+                .attr('href', safeHref(elem.Link))
+                .text(elem.Title || '')
+            title.append(titleLink)
+
+            const infoBlock = $('<div class="info"></div>')
+            const meta = $('<div class="h2"></div>')
+            const tracker = elem.Tracker || ''
+
+            if(tracker){
+                meta.append($('<img class="trackerIco" alt="">').attr('src', './img/ico/' + encodeURIComponent(trackerIconName(tracker)) + '.ico'))
+                meta.append(document.createTextNode(tracker))
+            }
+
+            const metaTitle = $('<span class="webResultTitle"></span>')
+            metaTitle.append($('<span class="size"></span>').text(elem.Size || ''))
+            metaTitle.append(document.createTextNode(' '))
+            metaTitle.append($('<span class="date"></span>').text(elem.dateHuman || ''))
+            metaTitle.append(document.createTextNode(' '))
+            metaTitle.append($('<span class="seeders"></span>').text('⬆ ' + (elem.Seed || 0)))
+            metaTitle.append(document.createTextNode(' '))
+            metaTitle.append($('<span class="leechers"></span>').text('⬇ ' + (elem.Peer || 0)))
+
+            const magnet = $('<span class="magnet"></span>')
+            magnet.append($('<a class="magneto ut-download-url"></a>').attr('href', safeHref(elem.Magnet, true)))
+            metaTitle.append(magnet)
+
+            meta.append(metaTitle)
+            item.append(title, infoBlock, meta)
+
+            if(elem.videoInfo){
+                const info = $('<div></div>')
+                appendInfoRow(info, 'Video', elem.videoInfo.video)
+                appendInfoRow(info, 'Audio', elem.videoInfo.audio)
+                appendInfoRow(info, 'Subtitle', elem.videoInfo.subtitle)
+                appendInfoRow(info, 'Voice', elem.videoInfo.voice)
+
+                item.find('.info').append(info)
+            }
+
+            if(elem.media && elem.media.length){
+                const icon = $('<span class="files"></span>').text('≣ ('+elem.media.length+')')
+
+                const files = $(`<div class="files">
+                        <div class="files-title">Файлы</div>
+                        <div class="files-list"></div>
+                    </div>`)
+
+                elem.media.forEach(file=>{
+                    $('.files-list',files).append($('<div></div>').text(file.path || ''))
+                })
+
+                icon.on('click',()=>{
+                    files.addClass('show')
+                })
+
+                $('.info',item).append(files)
+
+                $('.webResultTitle',item).prepend(icon)
+            }
+
+            return item[0]
+        }
+
+
+        function initFilter(){
+            filter_search.voice    = ["Любая"]
+            filter_search.tracker  = ["Любой"]
+            filter_search.year     = ["Любой"]
+            filter_search.season   = ["Любой"]
+            filter_search.category = ["Любая"]
+
+            let years   = []
+            let seasons = []
+            let types   = []
+            let quality = []
+
+            results.forEach(element => {
+                if(Number.isInteger(element.AudioQuality) && filter_search.voice.indexOf(element.AudioQuality) === -1){
+                    filter_search.voice.push(element.AudioQuality)
+                }
+
+                if(filter_search.tracker.indexOf(element.Tracker) === -1) filter_search.tracker.push(element.Tracker)
+
+                if(years.indexOf(element.Year) === -1 && element.Year) years.push(element.Year)
+                if(quality.indexOf(element.VideoQuality) === -1 && Number.isInteger(element.VideoQuality)) quality.push(element.VideoQuality)
+
+                if(element.seasons && element.seasons.length){
+                    element.seasons.forEach(s=>{
+                        if(seasons.indexOf(s) === -1 && s) seasons.push(s)
+                    })
+                }
+
+                if(element.types && element.types.length){
+                    element.types.forEach(s=>{
+                        if(types.indexOf(s) === -1 && s) types.push(s)
+                    })
+                }
+            })
+
+            years.sort().reverse()
+            seasons.sort().reverse()
+            types.sort().reverse()
+            quality.sort((a,b)=>Number(a)-Number(b))
+            filter_search.voice.sort((a,b)=>{
+                if(a === 'Любая') return -1
+                if(b === 'Любая') return 1
+                return Number(a)-Number(b)
+            })
+
+            years.splice( 0, 0, "Любой" )
+            seasons.splice( 0, 0, "Любой" )
+            types.splice( 0, 0, "Любая" )
+            quality.splice( 0, 0, "Любое" )
+
+            filter_search.year = years
+            filter_search.season = seasons
+            filter_search.category = types
+            filter_search.quality = quality
+
+            const append = function(name, value){
+                const select = $('[name="'+name+'"]', filrt)
+
+                value.forEach(v=>{
+                    let label = v
+                    if(name === 'quality' && v !== 'Любое') label = videoQualityLabel(v)
+                    if(name === 'voice' && v !== 'Любая') label = audioQualityLabel(v)
+
+                    select.append($('<option></option>').val(v).text(label))
+                })
+
+                select.val(value[0])
+            }
+
+            append('voice', filter_search.voice)
+            append('tracker', filter_search.tracker)
+            append('year', filter_search.year)
+            append('season', filter_search.season)
+            append('category', filter_search.category)
+            append('quality', filter_search.quality)
+        }
+
+        function resetFilter(){
+            $('[name="type"],[name="refine"],[name="exclude"]',filrt).val('')
+            $('[name="quality"],[name="year"],[name="tracker"],[name="voice"],[name="season"],[name="category"]',filrt).each(function(){
+                $(this).val($('option',this).eq(0).attr('value'))
+            })
+
+        }
+
+        function filter(){
+            const value = name => $('[name="' + name + '"]', filrt).val()
+            const quality = value('quality'), voice = value('voice')
+            const type = value('type'), tracker = value('tracker')
+            const category = value('category'), season = value('season'), year = value('year')
+            const refine = value('refine').toLowerCase()
+            const exclude = value('exclude').toLowerCase()
+
+            filtred = results.filter(element => {
+                if (quality !== "Любое" && element.VideoQuality !== Number(quality)) return false
+                if (voice !== "Любая" && element.AudioQuality !== Number(voice)) return false
+                if (type && element.videotype !== type) return false
+                if (tracker !== "Любой" && element.Tracker !== tracker) return false
+                if (year !== "Любой" && element.Year !== Number(year)) return false
+                if (season !== "Любой" && !(element.seasons || []).includes(Number(season))) return false
+                if (category !== "Любая" && !(element.types || []).includes(category)) return false
+                if (!refine && !exclude) return true
+                const title = (element.Title || '').toLowerCase()
+                return title.includes(refine) && (!exclude || !title.includes(exclude))
+            })
+        }
+
+        function search(){
+            const query = window.localStorage.getItem('search')
+            const current = ++searchNumber
+            renderNumber += 1
+            clearTimeout(keyuptimer)
+            if (activeRequest) activeRequest.abort()
+            activeRequest = null
+            loading.hide()
+            filtred = []
+
+            content.empty()
+
+            empty.hide()
+
+            noresults.hide()
+
+            filrt.hide()
+
+            results = []
+
+            resetFilter()
+
+            $('[name="year"],[name="tracker"],[name="voice"],[name="season"],[name="category"],[name="quality"]',filrt).empty()
+
+            if(query){
+                loading.show()
+
+                activeRequest = $.ajax({
+                    dataType: 'json',
+                    url: '/search?query='+encodeURIComponent(query)+(window.localStorage.getItem('exact') == '1' ? '&exact=true' : ''),
+                    success: (json) => {
+                        if (current !== searchNumber) return
+                        activeRequest = null
+                        loading.hide()
+
+                        if(Array.isArray(json) && json.length){
+                            results = json
+
+                            results.forEach(function(elem){
+                                let date = new Date(elem.CreateDate)
+
+                                elem.date = date.getTime()
+                                elem.videotype = [301, 302, 304, 305, 307, 308].includes(elem.VideoQuality) ? 'hdr' : 'sdr'
+
+                                elem.dateHuman = (elem.CreateDate || '').slice(0, 10)
+
+                            })
+
+                            initFilter()
+
+                            filter()
+
+                            sort()
+
+                            filrt.show()
+                        }
+                        else{
+                            noresults.show()
+                        }
+                    },
+                    error: () => {
+                        if (current !== searchNumber) return
+                        activeRequest = null
+                        loading.hide()
+
+                        noresults.show()
+                    }
+                })
+            }else{
+                empty.show()
+            }
+        }
+
+
+        $('#search').submit(function(e){
+            e.preventDefault()
+
+            window.localStorage.setItem('search', input.val())
+
+            search()
+        })
+
+        if(window.localStorage.getItem('search')){
+            input.val(window.localStorage.getItem('search'))
+        }
+
+        $('input[type=radio][name=sort]').change(function() {
+            window.localStorage.setItem('sort',this.value)
+
+            if(results.length) sort()
+        });
+
+        if(window.localStorage.getItem('sort')){
+            $('input[type=radio][value='+window.localStorage.getItem('sort')+']').prop('checked', true)
+        }
+
+        if(window.localStorage.getItem('exact') == '1'){
+            $('#exactSearch').prop('checked', true)
+        }
+
+        $('select,input',filrt).on('change',function(){
+            filter()
+
+            sort()
+        })
+
+        let keyuptimer
+
+        $('input',filrt).on('keyup',function(){
+            clearTimeout(keyuptimer)
+
+            keyuptimer = setTimeout(()=>{
+                filter()
+
+                sort()
+            },200)
+        })
+
+        $('.filter-button',filrt).on('click',function(){
+            resetFilter()
+
+            filter()
+
+            sort()
+        })
+
+        $('#exactSearch').change(function(){
+            window.localStorage.setItem('exact',this.checked ? 1 : 0)
+
+            search()
+        })
+
+
+
+        search()
+
+    </script>
+
+
+    <div class="footer">
+        <span>Работает на <a>Crazy Spider</a></span>
+    </div>
+</div>
+
+<a href="#" id="back-to-top" title="To infinity and beyond"><i class="fas fa-space-shuttle fa-rotate-270"></i></a>
+
+</body>
+</html>
