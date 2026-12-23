@@ -281,6 +281,93 @@ async fn generates_fifty_collections_rotates_and_preserves_last_good_file() -> R
 }
 
 #[tokio::test]
+async fn failed_collections_keep_previous_versions_without_blocking_others() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let paths = Paths::new(root.path(), root.path());
+    let store = Arc::new(Store::open(&paths.db())?);
+    let rows: Vec<Torrent> = serde_json::from_str(include_str!("fixtures/list.go.json"))?;
+    store.merge(&rows)?;
+    let catalog = Arc::new(Catalog::new(store.load()?));
+
+    let mut themes = vec![
+        json!({"Title":"Зима","Overview":"О","Prompt":"Зимняя тема"}),
+        json!({"Title":"Старая","Overview":"О","Prompt":"Сбой"}),
+        json!({"Title":"Без копии","Overview":"О","Prompt":"Сбой"}),
+    ];
+    for i in 3..50 {
+        themes.push(json!({"Title":format!("Тема {i}"),"Overview":"О","Prompt":"Другое"}));
+    }
+    let config = paths.state.join("collections.json");
+    let state = json!({"Collections":themes,"LastUpdated":"2001-01-01T00:00:00Z"}).to_string();
+    fs::write(&config, &state)?;
+    let release = paths.releases.join("colls_movie_ai.json");
+    let previous = json!([{
+        "name":"Старая", "overview":"О", "parts":[{"id":5}],
+        "poster_path":"/releases/imgs/7.png", "backdrop_path":""
+    }]);
+    export::gzip(&release, &previous)?;
+    fs::create_dir_all(paths.releases.join("imgs"))?;
+    fs::write(paths.releases.join("imgs/7.png"), b"old cover")?;
+    let old = fs::read(&release)?;
+
+    let client = |working: bool| {
+        Http::with_transport(
+            "https://fixture.test",
+            Arc::new(Fake(move |req: &Request| {
+                if req.service == Service::Tmdb {
+                    let pines = req.url.query_pairs().any(|(_, v)| v == "Pines");
+                    let found = if pines { vec![movie()] } else { vec![] };
+                    return ok(json!({"results":found}));
+                }
+                let text = req.body.as_ref().unwrap()["contents"][0]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap();
+                let answer = if text.starts_with("Ответь только JSON") {
+                    r#"[{"Title":"Новая","Overview":"О","Prompt":"Другое"}]"#
+                } else if !working || text.ends_with("Сбой") {
+                    return Reply {
+                        status: 400,
+                        body: vec![],
+                    };
+                } else if text.ends_with("Зимняя тема") {
+                    "Pines (2026)"
+                } else {
+                    "No match (2000)"
+                };
+                ok(json!({"candidates":[{"content":{"parts":[{"text":answer}]}}]}))
+            })),
+        )
+    };
+    let mut publisher = Publisher {
+        paths: paths.clone(),
+        tmdb: Tmdb {
+            http: client(false),
+            store,
+        },
+        catalog,
+    };
+    assert!(publisher.collections().await.is_err());
+    assert_eq!(fs::read(&release)?, old);
+    assert_eq!(fs::read_to_string(&config)?, state);
+
+    publisher.tmdb.http = client(true);
+    publisher.collections().await?;
+    let data = read(&release);
+    let names: Vec<_> = data
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Зима", "Старая"]);
+    assert_eq!(data[1]["parts"], previous[0]["parts"]);
+    // The rotated theme shifted every position by one.
+    assert_eq!(data[1]["poster_path"], "/releases/imgs/2.png");
+    assert_eq!(fs::read(paths.releases.join("imgs/2.png"))?, b"old cover");
+    Ok(())
+}
+
+#[tokio::test]
 async fn jobs_publish_consistent_search_snapshots_without_restarting() -> Result<()> {
     use numruster::{
         config::Overrides,

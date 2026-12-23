@@ -9,11 +9,19 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
+use flate2::read::GzDecoder;
 use futures_util::{StreamExt, stream};
 use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, io::Write, path::Path, sync::LazyLock};
+use serde_json::Value;
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{BufReader, Write},
+    path::Path,
+    sync::LazyLock,
+};
 
 const SIZE: usize = 50;
 const RENEW_SECONDS: i64 = 160 * 3600;
@@ -134,6 +142,34 @@ struct Release {
     backdrop_path: String,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Entry {
+    Fresh(Release),
+    Kept(Value),
+}
+
+/// Find a theme in the published file, together with the bytes of its cover.
+/// Covers are numbered by position, so a kept theme may need a new number.
+fn published(releases: &Path, title: &str) -> Result<Option<(Value, Option<Vec<u8>>)>> {
+    let path = releases.join("colls_movie_ai.json");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let entries: Vec<Value> =
+        serde_json::from_reader(BufReader::new(GzDecoder::new(File::open(path)?)))?;
+    let Some(mut entry) = entries.into_iter().find(|e| e["name"] == title) else {
+        return Ok(None);
+    };
+    let cover = entry["poster_path"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("/releases/imgs/")?.strip_suffix(".png"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|n| fs::read(releases.join(format!("imgs/{n}.png"))).ok());
+    entry["poster_path"] = "".into();
+    Ok(Some((entry, cover)))
+}
+
 impl Publisher {
     async fn parts(&self, collection: &Collection) -> Result<Vec<Matched>> {
         let prompt = format!(
@@ -213,13 +249,44 @@ impl Publisher {
         config.update(&self.tmdb.http).await?;
         let mut releases = Vec::new();
         let mut posters = Vec::new();
+        let mut fresh = 0;
+        let mut failed = 0;
         for (idx, collection) in config.collections.iter().enumerate() {
             tracing::info!(
                 collection = idx + 1,
                 total = config.collections.len(),
                 "building collection"
             );
-            let found = self.parts(collection).await?;
+            let poster_path = format!("/releases/imgs/{idx}.png");
+            let poster_file = self.paths.releases.join(format!("imgs/{idx}.png"));
+            let found = match self.parts(collection).await {
+                Ok(found) => found,
+                Err(err) => {
+                    failed += 1;
+                    let dir = self.paths.releases.clone();
+                    let title = collection.title.clone();
+                    let previous = tokio::task::spawn_blocking(move || published(&dir, &title))
+                        .await?
+                        .unwrap_or_else(|err| {
+                            tracing::warn!(%err, "cannot read previous collections");
+                            None
+                        });
+                    tracing::warn!(
+                        collection = idx + 1,
+                        error = %format!("{err:#}"),
+                        kept_previous = previous.is_some(),
+                        "collection failed"
+                    );
+                    if let Some((mut entry, cover)) = previous {
+                        if let Some(bytes) = cover {
+                            entry["poster_path"] = poster_path.into();
+                            posters.push((poster_file, bytes));
+                        }
+                        releases.push(Entry::Kept(entry));
+                    }
+                    continue;
+                }
+            };
             if found.is_empty() {
                 continue;
             }
@@ -232,18 +299,20 @@ impl Publisher {
             };
             match self.cover_bytes(&found).await {
                 Ok(Some(bytes)) => {
-                    release.poster_path = format!("/releases/imgs/{idx}.png");
-                    posters.push((self.paths.releases.join(format!("imgs/{idx}.png")), bytes));
+                    release.poster_path = poster_path;
+                    posters.push((poster_file, bytes));
                 }
                 Ok(None) => {}
                 Err(err) => tracing::warn!(%err, "cover unavailable"),
             }
-            releases.push(release);
+            releases.push(Entry::Fresh(release));
+            fresh += 1;
         }
         ensure!(
-            !releases.is_empty(),
-            "no matching films, preserving previous collections"
+            fresh > 0,
+            "no collections built ({failed} failed), preserving previous collections"
         );
+        tracing::info!(fresh, failed, "publishing collections");
         let dest = self.paths.releases.join("colls_movie_ai.json");
         tokio::task::spawn_blocking(move || {
             for (filename, png) in posters {
