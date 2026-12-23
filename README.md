@@ -1,10 +1,22 @@
 # NUMRuster
 
-Порт NUMParser 1.12 на Rust для Linux x86_64. Один процесс обновляет каталог Rutor, сопоставляет записи с TMDB, формирует подборки Gemini и обслуживает поиск. Веб-интерфейс, jQuery и значки встроены в исполняемый файл.
+Порт NUMParser 1.12 на Rust для Linux, Windows, macOS, FreeBSD и Android. Один процесс обновляет каталог Rutor, сопоставляет записи с TMDB, формирует подборки Gemini и обслуживает поиск. Веб-интерфейс, jQuery и значки встроены в исполняемый файл.
 
 ## Запуск из ZIP
 
-Готовая сборка использует glibc 2.39. Для систем с более старой glibc собирайте проект из исходников на целевой системе. Установите системные библиотеки SQLite с поддержкой JSON, GD с JPEG и PNG, а также стандартную библиотеку C++. Для Debian и Ubuntu нужны пакеты `libsqlite3-0`, `libgd3`, `libstdc++6` и `tzdata`. Проверьте зависимости командой `ldd ./numruster`.
+SQLite, TLS с корневыми сертификатами и обработка изображений встроены в программу, отдельные библиотеки не нужны. Архив `NUMRuster-ВЕРСИЯ-all-platforms.zip` содержит программы для всех платформ, выберите файл по таблице. Архив с `x86_64-unknown-linux-gnu` в имени собран для Linux x86_64 и требует glibc не старше той, что была на компьютере сборки.
+
+| Файл `numruster-…` | Система |
+| --- | --- |
+| `linux-amd64`, `linux-386`, `linux-arm64`, `linux-arm7`, `linux-arm5` | Любой Linux, программа не зависит от glibc |
+| `linux-mips`, `linux-mipsle`, `linux-mips64`, `linux-mips64le` | Linux на MIPS, вычисления без FPU |
+| `windows-amd64.exe`, `windows-386.exe` | Windows 10 и новее |
+| `windows-amd64-nogui.exe` | Windows 10 и новее, без окна консоли |
+| `darwin-amd64`, `darwin-arm64` | macOS 11+ на Intel и Apple Silicon |
+| `freebsd-amd64` | FreeBSD 14+ |
+| `android-arm64`, `android-arm7`, `android-386`, `android-amd64` | Android 5.0 и новее, запуск из терминала |
+
+Сценарии `proxy.sh` и `copy.sh` запускаются через `/bin/sh`, а на Android через `/system/bin/sh`. На Windows они не поддерживаются.
 
 Распакуйте ZIP в отдельный каталог. Проверьте контрольную сумму и создайте конфигурацию, если её ещё нет.
 
@@ -43,7 +55,7 @@ test -e config.yml || install -m 600 config.example.yml config.yml
 
 Приложение использует системный DNS. Только при явно выбранном хосте `rutor.lib`, если имя не разрешается локально, включается дополнительный запрос через `dig` к `151.80.222.79` из исходного NUMParser. Для этого варианта установите `dnsutils`. Глобальная подмена DNS и проверочный запрос к Google при старте исключены.
 
-Если включён `useproxy`, перед заданием запускается существующий `proxy.sh`. В `proxy.list` укажите по одному URL или `host:port` на строку. Пустой список переключает клиент на `proxy`. После успешного задания выполняется существующий `copy.sh`. Оба файла запускаются через `/bin/sh` из каталога состояния. Разрешайте запись туда только владельцу сервиса.
+Если включён `useproxy`, перед заданием запускается существующий `proxy.sh`. В `proxy.list` укажите по одному URL или `host:port` на строку. Пустой список переключает клиент на `proxy`. После успешного задания выполняется существующий `copy.sh`. Оба файла запускаются из каталога состояния. Разрешайте запись туда только владельцу сервиса.
 
 ## HTTP и файлы
 
@@ -81,7 +93,7 @@ NUMRuster создаёт пустую SQLite `db/numruster.sqlite3`. Файл bb
 
 ## Разработка
 
-Для сборки нужны Rust 1.98+ с Cargo, CMake, компиляторы C/C++, Clang с libclang, Perl и системные библиотеки из раздела запуска. Для упаковки нужны Python 3 и zip. Для проверки JavaScript нужен Node.js 18+. Если доступен модуль `jsdom`, сценарий также запускает `node tests/ui.cjs` с имитацией запросов к API.
+Для сборки нужны Rust 1.98+ с Cargo и компилятор C. Для упаковки нужны Python 3 и zip. Для проверки JavaScript нужен Node.js 18+. Если доступен модуль `jsdom`, сценарий также запускает `node tests/ui.cjs` с имитацией запросов к API.
 
 ```bash
 cargo build --locked
@@ -93,5 +105,12 @@ python3 scripts/smoke.py target/release/numruster
 ```
 
 `scripts/check.sh` запускает rustfmt, Clippy, тесты и проверку синтаксиса JS. Тесты используют фиктивные ответы, временные базы и HTTP/1.1 в памяти. `smoke.py` отдельно проверяет реальный TCP на `127.0.0.1` без обращения к внешним API. Из распакованного архива запустите `python3 scripts/smoke.py ./numruster`. `build.sh` собирает нативный ZIP и файл SHA-256 в `dist/`.
+
+`build-all.sh` собирает на Linux x86_64 программы для всех платформ и общий ZIP. Для него нужны Zig 0.17.1, `cargo-zigbuild` 0.25.1, Android NDK r29, компонент `rust-src` и цели Rust, перечисленные в начале сценария. Для MIPS64 дополнительно нужны Clang 18, `make`, `curl` и доступ к `deb.debian.org`: сценарий сам собирает musl. Пути можно задать через `ZIG` и `ANDROID_NDK_HOME`. Чтобы собрать отдельные платформы без общего архива, перечислите их.
+
+```bash
+./build-all.sh
+./build-all.sh linux-arm64 windows-amd64.exe
+```
 
 Исходники разбиты на `src/parser/`, `src/search.rs`, `src/store/`, `src/http.rs`, `src/tmdb.rs`, `src/releases/`, `src/collections.rs`, `src/cover/`, `src/jobs.rs` и `src/web.rs`. Статика лежит в `web/public/`, справочники озвучки в `assets/`. Для проверки совместимости в `tests/fixtures/` сохранены ответы NUMParser 1.12 на синтетических данных.

@@ -5,16 +5,16 @@ use crate::{
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::http::HeaderValue;
 use futures_util::{StreamExt, future::BoxFuture};
+use reqwest::{Client, Proxy, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use url::Url;
-use wreq::{Client, Proxy, redirect::Policy};
 
 const TMDB: &str = "https://api.themoviedb.org/3/";
 const DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
@@ -111,9 +111,20 @@ pub trait Transport: Send + Sync {
     fn execute<'a>(&'a self, req: &'a Request) -> BoxFuture<'a, Result<Reply>>;
 }
 
+/// One way out, with its own connection pools. Proxy lists can be long, so
+/// clients are created on first use.
+#[derive(Default)]
+struct Route {
+    proxy: Option<Proxy>,
+    following: OnceLock<Client>,
+    direct: OnceLock<Client>,
+}
+
 struct Network {
-    client: Client,
-    proxies: Vec<Proxy>,
+    resolver: Option<Arc<crate::nic::NicResolver>>,
+    /// Used for services that never go through a proxy.
+    plain: Route,
+    proxies: Vec<Route>,
     next: AtomicUsize,
     token: HeaderValue,
     key: HeaderValue,
@@ -151,22 +162,18 @@ impl Network {
         };
         let proxies = proxy_urls(cfg, &list)?
             .into_iter()
-            .map(|url| Proxy::all(url).map_err(|_| anyhow!("invalid proxy URL")))
+            .map(|url| {
+                Ok(Route {
+                    proxy: Some(Proxy::all(url).map_err(|_| anyhow!("invalid proxy URL"))?),
+                    ..Route::default()
+                })
+            })
             .collect::<Result<Vec<_>>>()?;
-        let mut builder = Client::builder();
-        if Url::parse(&cfg.host)?.host_str() == Some(crate::nic::HOST) {
-            builder = builder.dns_resolver(crate::nic::NicResolver::default());
-        }
-        let client = builder
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
-            .pool_max_idle_per_host(20)
-            .gzip(true)
-            .user_agent(concat!("NUMRuster/", env!("CARGO_PKG_VERSION")))
-            .build()?;
+        let resolver = (Url::parse(&cfg.host)?.host_str() == Some(crate::nic::HOST))
+            .then(|| Arc::new(crate::nic::NicResolver::default()));
         Ok(Self {
-            client,
+            resolver,
+            plain: Route::default(),
             proxies,
             next: AtomicUsize::new(0),
             token: secret(&cfg.tmdbtoken)?,
@@ -174,35 +181,61 @@ impl Network {
         })
     }
 
-    fn prepare(&self, req: &Request) -> wreq::RequestBuilder {
-        let url = req.url.as_str();
-        let mut builder = match &req.body {
-            Some(data) => self.client.post(url).json(data),
-            None => self.client.get(url),
-        };
-        if !self.proxies.is_empty() && matches!(req.service, Service::Tracker | Service::Tmdb) {
+    fn client(&self, service: Service) -> Result<&Client> {
+        let proxied = matches!(service, Service::Tracker | Service::Tmdb);
+        let route = if proxied && !self.proxies.is_empty() {
             let i = self.next.fetch_add(1, Ordering::Relaxed) % self.proxies.len();
-            builder = builder.proxy(self.proxies[i].clone());
+            &self.proxies[i]
+        } else {
+            &self.plain
+        };
+        // Only the tracker request carries no credentials and may be redirected.
+        let (cell, policy) = if service == Service::Tracker {
+            (&route.following, Policy::limited(5))
+        } else {
+            (&route.direct, Policy::none())
+        };
+        if let Some(client) = cell.get() {
+            return Ok(client);
         }
-        match req.service {
-            Service::Tracker => builder
-                .timeout(Duration::from_secs(30))
-                .redirect(Policy::limited(5)),
+        let mut builder = Client::builder()
+            .no_proxy()
+            .redirect(policy)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(20)
+            .user_agent(concat!("NUMRuster/", env!("CARGO_PKG_VERSION")));
+        if let Some(proxy) = &route.proxy {
+            builder = builder.proxy(proxy.clone());
+        }
+        if let Some(resolver) = &self.resolver {
+            builder = builder.dns_resolver(resolver.clone());
+        }
+        let client = builder
+            .build()
+            .map_err(|_| anyhow!("cannot create HTTP client"))?;
+        Ok(cell.get_or_init(|| client))
+    }
+
+    fn prepare(&self, req: &Request) -> Result<reqwest::RequestBuilder> {
+        let client = self.client(req.service)?;
+        let url = req.url.as_str();
+        let builder = match &req.body {
+            Some(data) => client.post(url).json(data),
+            None => client.get(url),
+        };
+        Ok(match req.service {
+            Service::Tracker => builder.timeout(Duration::from_secs(30)),
             Service::Tmdb => builder
                 .header("authorization", &self.token)
-                .header("accept", "application/json")
-                .redirect(Policy::none()),
-            Service::Gemini => builder
-                .header("x-goog-api-key", &self.key)
-                .redirect(Policy::none()),
-            Service::Image => builder
-                .timeout(Duration::from_secs(60))
-                .redirect(Policy::none()),
-        }
+                .header("accept", "application/json"),
+            Service::Gemini => builder.header("x-goog-api-key", &self.key),
+            Service::Image => builder.timeout(Duration::from_secs(60)),
+        })
     }
 
     async fn send(&self, req: &Request) -> Result<Reply> {
-        let response = self.prepare(req).send().await.map_err(|err| {
+        let response = self.prepare(req)?.send().await.map_err(|err| {
             if err.is_timeout() {
                 anyhow!("HTTP timeout")
             } else {
@@ -415,7 +448,7 @@ mod tests {
                 url,
                 body: (service == Service::Gemini).then(|| json!({"contents":[]})),
             };
-            let request = client.prepare(&req).build()?;
+            let request = client.prepare(&req)?.build()?;
             let hdrs = request.headers();
             assert_eq!(
                 hdrs.get("authorization").map(HeaderValue::is_sensitive),

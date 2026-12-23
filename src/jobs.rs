@@ -84,6 +84,11 @@ pub struct Jobs {
     pub overrides: Overrides,
 }
 
+#[cfg(target_os = "android")]
+const SHELL: &str = "/system/bin/sh";
+#[cfg(not(target_os = "android"))]
+const SHELL: &str = "/bin/sh";
+
 async fn hook(paths: &Paths, script: &'static str) -> Result<()> {
     let path = paths.state.join(script);
     if !path.try_exists()? {
@@ -92,7 +97,7 @@ async fn hook(paths: &Paths, script: &'static str) -> Result<()> {
     ensure!(path.is_file(), "{script} must be a regular file");
     let status = timeout(
         Duration::from_secs(300),
-        Command::new("/bin/sh")
+        Command::new(SHELL)
             .arg(path.canonicalize()?)
             .current_dir(&paths.state)
             .stdin(Stdio::null())

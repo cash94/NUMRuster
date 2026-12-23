@@ -1,5 +1,6 @@
 //! Optional resolver for the alternate tracker name supported by NUMParser.
 //! Never send ordinary application domains or user-provided DNS arguments to dig.
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -7,7 +8,6 @@ use std::{
     time::Duration,
 };
 use tokio::{net::lookup_host, process::Command, sync::OnceCell, time::timeout};
-use wreq::dns::{Addrs, Name, Resolve, Resolving};
 
 pub const HOST: &str = "rutor.lib";
 
@@ -91,7 +91,11 @@ mod tests {
         assert_eq!(values, ["192.0.2.1:0".parse::<SocketAddr>().unwrap()]);
         let resolver = NicResolver::default();
         resolver.0.set(values.clone()).unwrap();
-        let actual: Vec<_> = resolver.resolve(Name::from(HOST)).await.unwrap().collect();
+        let actual: Vec<_> = resolver
+            .resolve(HOST.parse::<Name>().unwrap())
+            .await
+            .unwrap()
+            .collect();
         assert_eq!(actual, values);
     }
 }

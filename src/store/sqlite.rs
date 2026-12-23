@@ -1,59 +1,14 @@
-//! Small ownership boundary for the system SQLite ABI. All SQL is static and all
+//! Small ownership boundary for the bundled SQLite. All SQL is static and all
 //! user data goes through bound parameters. Only text result columns are used.
 use anyhow::{Context, Result, anyhow, ensure};
+use libsqlite3_sys::*;
 use std::{
-    ffi::{CStr, CString, c_char, c_int, c_void},
+    ffi::{CStr, CString, c_int},
     path::Path,
     ptr,
 };
 
-type Handle = *mut c_void;
-const OK: c_int = 0;
-const ROW: c_int = 100;
-const DONE: c_int = 101;
-const OPEN_READWRITE: c_int = 2;
-const OPEN_CREATE: c_int = 4;
-const OPEN_FULLMUTEX: c_int = 0x10000;
-
-#[cfg_attr(
-    target_os = "linux",
-    link(name = "libsqlite3.so.0", kind = "dylib", modifiers = "+verbatim")
-)]
-#[cfg_attr(not(target_os = "linux"), link(name = "sqlite3"))]
-unsafe extern "C" {
-    fn sqlite3_open_v2(
-        path: *const c_char,
-        out: *mut Handle,
-        flags: c_int,
-        vfs: *const c_char,
-    ) -> c_int;
-    fn sqlite3_close(db: Handle) -> c_int;
-    fn sqlite3_errmsg(db: Handle) -> *const c_char;
-    fn sqlite3_busy_timeout(db: Handle, ms: c_int) -> c_int;
-    fn sqlite3_prepare_v2(
-        db: Handle,
-        sql: *const c_char,
-        len: c_int,
-        out: *mut Handle,
-        tail: *mut *const c_char,
-    ) -> c_int;
-    fn sqlite3_finalize(statement: Handle) -> c_int;
-    fn sqlite3_bind_parameter_count(statement: Handle) -> c_int;
-    fn sqlite3_bind_text(
-        statement: Handle,
-        pos: c_int,
-        text: *const c_char,
-        len: c_int,
-        destroy: Option<unsafe extern "C" fn(Handle)>,
-    ) -> c_int;
-    fn sqlite3_step(statement: Handle) -> c_int;
-    fn sqlite3_column_text(statement: Handle, column: c_int) -> *const u8;
-    fn sqlite3_column_bytes(statement: Handle, column: c_int) -> c_int;
-    fn sqlite3_reset(statement: Handle) -> c_int;
-    fn sqlite3_clear_bindings(statement: Handle) -> c_int;
-}
-
-pub(super) struct Connection(Handle);
+pub(super) struct Connection(*mut sqlite3);
 
 // SAFETY: the connection owns its handle and is opened in serialized mode.
 // The Store mutex also serializes every operation and transaction.
@@ -72,7 +27,7 @@ impl Connection {
     pub fn open(path: &Path) -> Result<Self> {
         let filename = CString::new(path.to_str().context("non-UTF8 database path")?)?;
         let mut handle = ptr::null_mut();
-        let flags = OPEN_READWRITE | OPEN_CREATE | OPEN_FULLMUTEX;
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
         // SAFETY: the path is NUL-terminated and handle is a writable out parameter.
         let status = unsafe { sqlite3_open_v2(filename.as_ptr(), &mut handle, flags, ptr::null()) };
         ensure!(!handle.is_null(), "could not allocate SQLite connection");
@@ -84,7 +39,7 @@ impl Connection {
     }
 
     fn check(&self, status: c_int) -> Result<()> {
-        if status == OK {
+        if status == SQLITE_OK {
             return Ok(());
         }
         // SAFETY: SQLite owns this string until the next call. Copy the error now.
@@ -131,7 +86,7 @@ impl Connection {
 
 pub(super) struct Statement<'c> {
     db: &'c Connection,
-    raw: Handle,
+    raw: *mut sqlite3_stmt,
     // SQLITE_STATIC borrows the string allocations until reset or finalize.
     values: Vec<CString>,
 }
@@ -179,8 +134,8 @@ impl Statement<'_> {
         // bytes are live. All SELECTs have one non-null text column.
         unsafe {
             match sqlite3_step(self.raw) {
-                DONE => Ok(None),
-                ROW => {
+                SQLITE_DONE => Ok(None),
+                SQLITE_ROW => {
                     let ptr = sqlite3_column_text(self.raw, 0);
                     ensure!(!ptr.is_null(), "expected text column");
                     let size = sqlite3_column_bytes(self.raw, 0);

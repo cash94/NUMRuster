@@ -2,13 +2,13 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-NUMRuster is a Rust port of the Go application NUMParser 1.12 for Linux x86_64. One process scrapes the Rutor tracker, matches torrents to TMDB, builds Gemini-generated film collections, and serves search plus release files over HTTP. `README.md` (in Russian) is the user-facing reference for settings, endpoints and schedules.
+NUMRuster is a Rust port of the Go application NUMParser 1.12. It runs on the same Linux, Windows, macOS, FreeBSD and Android platforms. One process scrapes the Rutor tracker, matches torrents to TMDB, builds Gemini-generated film collections, and serves search plus release files over HTTP. `README.md` (in Russian) is the user-facing reference for settings, endpoints and schedules.
 
 `AGENTS.md` is the shorter, tool-neutral contributor guide. Keep the two files consistent when commands or conventions change.
 
 ## Commands
 
-Requires Rust 1.98+, CMake, C/C++ compilers, Clang with libclang, Perl, and the system libraries `libsqlite3.so.0` and `libgd.so.3`.
+Requires Rust 1.98+ and a C compiler. `build-all.sh` also needs Zig, `cargo-zigbuild`, the Android NDK, `rust-src` and Clang; see `README.md`.
 
 ```bash
 cargo build --locked
@@ -17,7 +17,8 @@ cargo test --locked --test pipeline              # one integration test file
 cargo test --locked --test pipeline full_scan    # one test by name substring
 cargo test --locked --lib store::                # unit tests of one module
 cargo bench --locked --bench catalog             # offline; NUMRUSTER_BENCH_ROWS sets the size
-./build.sh                                       # release ZIP and SHA-256 in dist/
+./build.sh                                       # native release ZIP and SHA-256 in dist/
+./build-all.sh [PLATFORM...]                     # cross-compile all platforms, or only the named ones
 python3 scripts/smoke.py target/release/numruster  # real TCP on 127.0.0.1, no external APIs
 ```
 
@@ -38,7 +39,8 @@ Key design points:
 
 - **Search snapshot:** `Catalog` (`src/search.rs`) is an immutable in-memory inverted index over all rows. Search never queries SQLite.
 - **Change tracking:** `Store` relies on a TEMP table and triggers on its own connection, so writes made through any other connection never reach the running catalog.
-- **SQLite and GD are hand-written FFI** in `src/store/sqlite.rs` and `src/cover/codec.rs`. The SQLite wrapper accepts only static SQL and text parameters, and reads only the first column, which must be non-null text.
+- **Portable dependencies:** the platforms include big-endian and 32-bit MIPS without an FPU. Avoid crates that need system libraries, 64-bit atomics or a TLS library other than `rustls` with `ring`.
+- **SQLite** is bundled through `libsqlite3-sys`. The wrapper in `src/store/sqlite.rs` accepts only static SQL and text parameters, and reads only the first column, which must be non-null text.
 - **TMDB matching:** `Tmdb::resolve` tries the cached match by hash, then the IMDb ID from the row or tracker page, then a title search within one year. It accepts only an unambiguous candidate. Cached entities are keyed by media kind and ID.
 - **Outbound HTTP:** everything goes through `Http` (`src/http.rs`), which owns retries and delegates to the `Transport` trait. The real transport, `Network`, adds per-service credentials. Proxies apply only to the tracker and TMDB.
 - **Configuration:** `config.yml` is read by a small custom parser for flat scalars, not a YAML library. Precedence is CLI, environment, file, defaults. Each job re-reads it, and each search re-reads the host; a port change needs a restart.

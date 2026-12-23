@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Collect notices for the Rust dependencies used in a native build."""
+"""Collect notices for the Rust dependencies used in a build for one target or, without one, all targets."""
 import json
 from pathlib import Path
 import subprocess
 import sys
 
 
-def main(host):
+def main(target=None):
     data = subprocess.check_output([
         "cargo", "metadata", "--format-version", "1", "--locked",
-        "--offline", "--filter-platform", host,
+        "--offline", *(["--filter-platform", target] if target else []),
     ])
     packages = json.loads(data)["packages"]
     for package in sorted(packages, key=lambda p: (p["name"], p["version"])):
@@ -19,12 +19,10 @@ def main(host):
         print(f'\n--- {package["name"]} {package["version"]} ({package["license"]}) ---')
         notices = [p for p in root.iterdir()
                    if p.is_file() and p.name.startswith(("LICENSE", "COPYING", "NOTICE"))]
-        if package["name"] == "btls-sys":
-            notices.append(root / "deps/boringssl/LICENSE")
         for path in sorted(notices):
             print(path.relative_to(root))
             print(path.read_text(encoding="utf-8", errors="replace"))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])

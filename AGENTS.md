@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-NUMRuster is a Rust port of the Go application NUMParser 1.12 for Linux x86_64. It scrapes the Rutor tracker, matches torrents to TMDB, builds film collections with Gemini, and serves search and release files over HTTP. `README.md` (in Russian) documents settings, endpoints and schedules.
+NUMRuster is a Rust port of the Go application NUMParser 1.12 for Linux, Windows, macOS, FreeBSD and Android. It scrapes the Rutor tracker, matches torrents to TMDB, builds film collections with Gemini, and serves search and release files over HTTP. `README.md` (in Russian) documents settings, endpoints and schedules.
 
 ## Project Structure
 
@@ -15,13 +15,14 @@ NUMRuster is a Rust port of the Go application NUMParser 1.12 for Linux x86_64. 
 
 ## Build, Test, and Development Commands
 
-Building requires Rust 1.98+, CMake, C/C++ compilers, Clang with libclang, Perl, and the SQLite and GD system libraries. Run commands from the repository root.
+Building requires Rust 1.98+ and a C compiler. Cross-compilation tools are listed in `README.md`. Run commands from the repository root.
 
 - `cargo build --locked`: debug build.
 - `./scripts/check.sh`: formatting, Clippy, tests and JavaScript syntax. Run it before submitting a change.
 - `cargo test --locked --test pipeline full_scan`: a single integration test, selected by name.
 - `cargo bench --locked --bench catalog`: benchmark.
-- `./build.sh`: release ZIP and checksum in `dist/`.
+- `./build.sh`: native release ZIP and checksum in `dist/`.
+- `./build-all.sh [PLATFORM...]`: binaries for all or the named platforms.
 - `python3 scripts/smoke.py target/release/numruster`: smoke test over local TCP, after a release build.
 - `cargo run --locked -- --data-dir DIR --serve-only`: local server without background jobs.
 
@@ -29,7 +30,7 @@ Without a mode flag, the binary immediately contacts the live tracker, TMDB and 
 
 ## Coding Style and Naming
 
-Format Rust code with `cargo fmt --all`. Clippy warnings are errors: `cargo clippy --all-targets --locked -- -D warnings`. Keep `unsafe` code inside the FFI wrappers `src/store/sqlite.rs` and `src/cover/codec.rs`, with a `SAFETY` comment on each block.
+Format Rust code with `cargo fmt --all`. Clippy warnings are errors: `cargo clippy --all-targets --locked -- -D warnings`. Keep `unsafe` code inside the SQLite wrapper `src/store/sqlite.rs`, with a `SAFETY` comment on each block.
 
 In Markdown, use one top-level heading per document, title case for section headings, and backticks for paths and commands. Indent nested list items with two spaces. Run `grep -n '[[:blank:]]$' ./*.md` to find trailing whitespace. No output means no matches.
 

@@ -190,7 +190,7 @@ mod tests {
     fn decodes_jpeg_and_png_and_keeps_the_first_card_visible() -> Result<()> {
         let mut card = Image::new(20, 30);
         card.pixels.fill([230, 0, 0]);
-        let red = card.encode(true)?;
+        let red = card.jpeg()?;
         card.pixels.fill([0, 200, 0]);
         let green = card.png()?;
         let image = Image::decode(render(vec![red, green.clone()], Some(green))?)?;
