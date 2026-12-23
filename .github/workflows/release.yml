@@ -1,0 +1,207 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build, for example v1.0.0. Leave empty to use the tag selected above.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_VERSION: 1.100.1
+  NDK_SHA1: 87e2bb7e9be5d6a1c6cdf5ec40dd4e0c6d07c30b
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+      platforms: ${{ steps.tag.outputs.platforms }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - id: tag
+        name: Check that the tag matches the version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          if [[ $TAG != "v$version" ]]; then
+              echo "::error::Tag $TAG does not match version $version in Cargo.toml"
+              exit 1
+          fi
+          {
+              echo "tag=$TAG"
+              echo "sha=$(git rev-parse HEAD)"
+              echo "platforms=$(./build-all.sh --list | jq -Rnc '[inputs | split(" ") | {name: .[0], target: .[1], kind: .[2]}]')"
+          } >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Install Rust and jsdom
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+          npm install --prefix "$RUNNER_TEMP/js" --ignore-scripts --no-audit --no-fund jsdom@16.7.0
+          echo "NODE_PATH=$RUNNER_TEMP/js/node_modules" >> "$GITHUB_ENV"
+      - run: ./scripts/check.sh
+      - name: Build and test the native archive
+        run: |
+          ./build.sh
+          python3 scripts/smoke.py target/release/numruster
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-native
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    needs: prepare
+    name: ${{ matrix.platform.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        platform: ${{ fromJSON(needs.prepare.outputs.platforms) }}
+    env:
+      NAME: ${{ matrix.platform.name }}
+      TARGET: ${{ matrix.platform.target }}
+      KIND: ${{ matrix.platform.kind }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          case $KIND in
+              std*) rustup component add rust-src ;;
+              *) rustup target add "$TARGET" ;;
+          esac
+      - name: Install Zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet --no-deps --require-hashes -r .github/requirements.txt
+          zig=$("$RUNNER_TEMP/zig/bin/python" -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')/zig
+          "$zig" version
+          echo "ZIG=$zig" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/zig/bin/cargo-zigbuild" "$RUNNER_TEMP/bin/"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Install the Android NDK
+        if: matrix.platform.kind == 'ndk' || matrix.platform.kind == 'std64'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfO --retry 3 https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          echo "$NDK_SHA1  android-ndk-r29-linux.zip" | sha1sum --check
+          unzip -q android-ndk-r29-linux.zip
+          rm android-ndk-r29-linux.zip
+          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r29" >> "$GITHUB_ENV"
+      - name: Build
+        run: ./build-all.sh "$NAME" || { tail -60 "target/platforms/log/$NAME.log"; exit 1; }
+      - name: Run the Linux binary, in an emulator if needed
+        if: startsWith(matrix.platform.name, 'linux-')
+        run: |
+          case $NAME in
+              linux-amd64 | linux-386) ;;
+              *) sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static ;;
+          esac
+          python3 scripts/smoke.py "target/platforms/bin/numruster-$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.platform.name }}
+          path: target/platforms/bin/numruster-${{ matrix.platform.name }}
+          if-no-files-found: error
+          retention-days: 7
+
+  native:
+    needs: [prepare, build]
+    name: run on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        include:
+          - os: macos-15
+            pattern: binary-darwin-*
+          - os: windows-2025
+            pattern: binary-windows-*
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.pattern }}
+          path: bin
+          merge-multiple: true
+      - name: Run every binary
+        shell: bash
+        run: |
+          python=$(command -v python3 || command -v python)
+          for exe in bin/*; do
+              echo "== $exe"
+              chmod +x "$exe"
+              "$python" scripts/smoke.py "$exe"
+          done
+
+  release:
+    needs: [prepare, check, build, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          path: target/platforms/bin
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive-native
+          path: dist
+      - name: Pack all platforms
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          ./build-all.sh --pack
+          cd dist
+          sha256sum --check ./*.sha256
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 ||
+              gh release create "$TAG" --verify-tag --title "NUMRuster ${TAG#v}" --generate-notes
+          gh release upload "$TAG" --clobber dist/*

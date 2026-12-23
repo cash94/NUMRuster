@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build self-contained binaries for every NUMParser platform on a Linux x86_64 host.
 # Usage: ./build-all.sh [PLATFORM...], for example ./build-all.sh linux-arm64 windows-amd64.exe
+#        ./build-all.sh --list    print every platform, its Rust target and toolchain
+#        ./build-all.sh --pack    pack binaries that are already in target/platforms/bin
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -80,7 +82,41 @@ build() {
     install -m 755 "$CARGO_TARGET_DIR/$target/release/numruster$suffix" "$OUT/bin/numruster-$name"
 }
 
+pack() {
+    local platform version archive
+    for platform in "${PLATFORMS[@]}"; do
+        [[ -s $OUT/bin/numruster-${platform%% *} ]] || { echo "missing binary: ${platform%% *}" >&2; return 1; }
+    done
+    chmod 755 "$OUT"/bin/numruster-*
+    version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+    archive="NUMRuster-$version-all-platforms.zip"
+    install -m 644 README.md config.example.yml numruster.service "$OUT/bin/"
+    python3 scripts/notices.py > "$OUT/bin/THIRD-PARTY-NOTICES.txt"
+    mkdir -p dist
+    rm -f "$OUT/$archive"
+    (
+        cd "$OUT/bin"
+        sha256sum numruster-* > SHA256SUMS
+        zip -q "../$archive" numruster-* README.md config.example.yml numruster.service THIRD-PARTY-NOTICES.txt SHA256SUMS
+    )
+    mv "$OUT/$archive" dist/
+    (
+        cd dist
+        sha256sum "$archive" > "$archive.sha256"
+    )
+    echo "dist/$archive"
+}
+
+if [[ ${1:-} == --list ]]; then
+    printf '%s\n' "${PLATFORMS[@]}"
+    exit
+fi
 mkdir -p "$OUT/bin" "$OUT/log"
+if [[ ${1:-} == --pack ]]; then
+    cargo fetch --locked
+    pack
+    exit
+fi
 if [[ ${1:-} == --one ]]; then
     shift
     if build "$@" > "$OUT/log/$1.log" 2>&1; then
@@ -106,20 +142,4 @@ printf '%s\n' "${selected[@]}" | xargs -P "${PARALLEL:-3}" -L 1 "$PWD/build-all.
 
 # Pack only a complete set.
 [[ ${#selected[@]} -eq ${#PLATFORMS[@]} ]] || exit 0
-version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
-archive="NUMRuster-$version-all-platforms.zip"
-install -m 644 README.md config.example.yml numruster.service "$OUT/bin/"
-python3 scripts/notices.py > "$OUT/bin/THIRD-PARTY-NOTICES.txt"
-mkdir -p dist
-rm -f "$OUT/$archive"
-(
-    cd "$OUT/bin"
-    sha256sum numruster-* > SHA256SUMS
-    zip -q "../$archive" numruster-* README.md config.example.yml numruster.service THIRD-PARTY-NOTICES.txt SHA256SUMS
-)
-mv "$OUT/$archive" dist/
-(
-    cd dist
-    sha256sum "$archive" > "$archive.sha256"
-)
-echo "dist/$archive"
+pack
