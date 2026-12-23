@@ -3,7 +3,7 @@ mod sqlite;
 use crate::model::Torrent;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
-use sqlite::Connection;
+use sqlite::{Connection, Statement};
 use std::{
     fs,
     path::Path,
@@ -116,6 +116,50 @@ impl Store {
         })
     }
 
+    /// Number of torrents, TMDB entities and matches.
+    pub fn counts(&self) -> Result<[u64; 3]> {
+        let db = self.lock()?;
+        let count = |sql| -> Result<u64> {
+            let mut statement = db.prepare(sql)?;
+            let bytes = statement.next()?.context("no count")?;
+            Ok(std::str::from_utf8(bytes)?.parse()?)
+        };
+        Ok([
+            count("SELECT COUNT(*) FROM torrents")?,
+            count("SELECT COUNT(*) FROM entities")?,
+            count("SELECT COUNT(*) FROM matches")?,
+        ])
+    }
+
+    /// Add older data in one transaction. Existing rows are newer and win.
+    pub fn import(&self, work: impl FnOnce(&mut Import<'_>) -> Result<()>) -> Result<()> {
+        let db = self.lock()?;
+        db.transaction(|| {
+            work(&mut Import {
+                torrents: db.prepare(
+                    "INSERT INTO torrents(hash,link,data) VALUES (?1,?2,?3)
+                     ON CONFLICT(hash) DO UPDATE SET data=json_set(data,
+                        '$.IMDBID', COALESCE(NULLIF(json_extract(data,'$.IMDBID'),''),json_extract(excluded.data,'$.IMDBID')),
+                        '$.KPID', COALESCE(NULLIF(json_extract(data,'$.KPID'),''),json_extract(excluded.data,'$.KPID')))
+                     ON CONFLICT(link) DO NOTHING",
+                )?,
+                entities: db.prepare(
+                    "INSERT INTO entities(kind,id,imdb,data) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(kind,id) DO NOTHING",
+                )?,
+                // Go keeps only the ID, and movies and series share the numbers.
+                matches: db.prepare(
+                    "INSERT INTO matches(hash,kind,id)
+                     SELECT t.hash,e.kind,e.id FROM torrents AS t JOIN entities AS e
+                     ON e.id=?2 AND e.kind=CASE WHEN json_extract(t.data,'$.Categories')
+                        IN ('Movie','CartoonMovie','DocMovie') THEN 'movie' ELSE 'tv' END
+                     WHERE t.hash=?1
+                     ON CONFLICT(hash) DO NOTHING",
+                )?,
+            })
+        })
+    }
+
     pub fn set_ids(&self, hash: &str, imdb: &str, kp: &str) -> Result<()> {
         self.lock()?.exec(
             "UPDATE torrents SET data=json_set(data,
@@ -170,6 +214,28 @@ impl Store {
             "SELECT data FROM entities JOIN matches USING(kind,id) WHERE kind=?1 AND hash=?2",
             &[kind, hash],
         )
+    }
+}
+
+pub struct Import<'c> {
+    torrents: Statement<'c>,
+    entities: Statement<'c>,
+    matches: Statement<'c>,
+}
+
+impl Import<'_> {
+    pub fn torrent(&mut self, row: &Torrent) -> Result<()> {
+        self.torrents
+            .execute(&[&row.hash, &row.link, &serde_json::to_string(row)?])
+    }
+
+    pub fn entity(&mut self, kind: &str, id: i64, imdb: &str, data: &str) -> Result<()> {
+        self.entities.execute(&[kind, &id.to_string(), imdb, data])
+    }
+
+    /// Needs the torrent and the TMDB record of the same kind.
+    pub fn associate(&mut self, hash: &str, id: i64) -> Result<()> {
+        self.matches.execute(&[hash, &id.to_string()])
     }
 }
 

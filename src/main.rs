@@ -4,6 +4,7 @@ use numruster::{
     config::Config,
     diagnostics, https,
     jobs::Jobs,
+    migrate,
 };
 use std::{future::IntoFuture, net::SocketAddr};
 use tokio::{net::TcpListener, signal};
@@ -16,6 +17,10 @@ async fn main() -> Result<()> {
     };
     if options.mode == Mode::NewPassword {
         println!("{}", https::new_password(&options.paths)?);
+        return Ok(());
+    }
+    if let Mode::Migrate(source) = &options.mode {
+        println!("{}", migrate::run(source, &options.paths.db())?);
         return Ok(());
     }
     tracing_subscriber::fmt()

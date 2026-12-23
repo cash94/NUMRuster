@@ -9,6 +9,7 @@ pub mod files;
 pub mod http;
 pub mod https;
 pub mod jobs;
+pub mod migrate;
 pub mod model;
 mod nic;
 pub mod parser;

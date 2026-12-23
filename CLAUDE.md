@@ -57,7 +57,7 @@ Key design points:
 - **HTTPS access from outside:** `src/https/` serves the same routes on a second port, 8443 by default. `guard` requires a session for everything except the login page and its assets, even for LAN peers, because routers can hide the real address. Settings sent there must go through `hide_secrets`. `httpspassword` is stored in `config.yml`, created on the first start, and no settings API may return or change it. The plain HTTP port must never accept the password.
 - **Certificates:** `src/https/certificate.rs` chooses between `--ssl-cert`, Let's Encrypt and self-signed. `acme.rs` passes the tls-alpn-01 challenge through `tls/challenge.pem`, so `--ssl-certgen` works while the server runs. Test ACME changes against Pebble with `ACME_DIRECTORY` and `ACME_CA_FILE`, never against production limits.
 - **Never log secrets:** transport errors are deliberately replaced with generic messages because URLs can include proxy credentials.
-- The legacy bbolt file `db/numparser.db` must never be opened or modified.
+- The legacy bbolt file `db/numparser.db` must never be modified. Only `--migrate FILE` opens it, read-only, through the reader in `src/migrate/bolt.rs`. The `tests/fixtures/numparser-*.db` files were written by the Go code on little-endian and big-endian CPUs.
 
 ## Tests
 

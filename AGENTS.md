@@ -49,7 +49,7 @@ The `tests/fixtures/*.go.json` files are reference outputs from NUMParser 1.12. 
 - A failed job must leave the previously published release files intact.
 - Settings routes accept connections from the local network only, or through the password-protected HTTPS port in `src/https/`, which never returns stored keys. Search and release files are public.
 - Never commit or log API keys or proxy credentials. `config.yml` and `aig.key` are ignored by Git.
-- Never open or modify the legacy database `db/numparser.db`.
+- Never modify the legacy database `db/numparser.db`. Only `--migrate FILE` may open it, read-only.
 
 ## Commits and Pull Requests
 

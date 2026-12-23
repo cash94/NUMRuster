@@ -22,6 +22,7 @@ const HELP: &str = "NUMRuster — сервер поиска и генерато�
       --ssl-certgen     Получить новый сертификат Let's Encrypt для domain и выйти
       --ssl-cert FILE   Свой сертификат PEM вместо Let's Encrypt
       --ssl-key FILE    Ключ к нему, если он не в том же файле
+      --migrate FILE    Перенести данные из базы NUMParser (numparser.db) и выйти
       --proxy URL       Прокси HTTP(S) или SOCKS
       --useproxy        Читать адреса из proxy.list по очереди
       --data-dir PATH   Общий каталог конфигурации, базы и релизов
@@ -41,6 +42,7 @@ pub enum Mode {
     Check,
     NewPassword,
     NewCertificate,
+    Migrate(PathBuf),
     Once(Vec<Job>),
 }
 
@@ -92,6 +94,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> 
             "--https-port" => overrides.https_port = Some(value()?),
             "--new-password" if inline.is_none() => set_mode(Mode::NewPassword)?,
             "--ssl-certgen" if inline.is_none() => set_mode(Mode::NewCertificate)?,
+            "--migrate" => {
+                let file = PathBuf::from(value()?);
+                set_mode(Mode::Migrate(file))?;
+            }
             "--ssl-cert" => cert = Some(value()?.into()),
             "--ssl-key" => key = Some(value()?.into()),
             "-proxy" | "--proxy" => overrides.proxy = Some(value()?),
@@ -174,6 +180,10 @@ mod tests {
         assert_eq!(options.own.unwrap().key, PathBuf::from("a.pem"));
         assert!(parse(["--ssl-key", "a.pem"].map(str::to_owned)).is_err());
         assert!(parse(["--ssl-certgen", "--ssl-cert=a.pem"].map(str::to_owned)).is_err());
+        let options = parse(["--migrate", "old.db"].map(str::to_owned))?.unwrap();
+        assert_eq!(options.mode, Mode::Migrate("old.db".into()));
+        assert!(parse(["--migrate"].map(str::to_owned)).is_err());
+        assert!(parse(["--migrate=old.db", "--once"].map(str::to_owned)).is_err());
         assert!(parse(["--once", "--serve-only"].map(str::to_owned)).is_err());
         let options = parse(["--https-port", "8443"].map(str::to_owned))?.unwrap();
         assert_eq!(options.overrides.https_port.as_deref(), Some("8443"));
