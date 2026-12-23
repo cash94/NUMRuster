@@ -174,3 +174,7 @@ python3 scripts/smoke.py target/release/numruster
 - **Вручную:** на вкладке Actions откройте Release, нажмите Run workflow и выберите тег в списке или впишите его в поле. То же самое делает `gh workflow run release.yml -f tag=v1.0.0`. Если релиз уже есть, его архивы заменяются.
 
 Исходники разбиты на `src/parser/`, `src/search.rs`, `src/store/`, `src/http.rs`, `src/tmdb.rs`, `src/releases/`, `src/collections.rs`, `src/https/`, `src/cover/`, `src/jobs.rs` и `src/web.rs`. Статика лежит в `web/public/`, справочники озвучки в `assets/`. Для проверки совместимости в `tests/fixtures/` сохранены ответы NUMParser 1.12 на синтетических данных.
+
+## Лицензия
+
+NUMRuster распространяется по лицензии [GNU GPL версии 3](LICENSE). Это перенос на Rust программы [NUMParser](https://github.com/trinity-aml/NUMParser), основанной на [проекте YouROK](https://github.com/YouROK/NUMParser). Сторонние библиотеки распространяются по своим лицензиям, их тексты лежат в архивах релизов в файле `THIRD-PARTY-NOTICES.txt`.

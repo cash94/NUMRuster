@@ -90,14 +90,14 @@ pack() {
     chmod 755 "$OUT"/bin/numruster-*
     version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
     archive="NUMRuster-$version-all-platforms.zip"
-    install -m 644 README.md config.example.yml numruster.service "$OUT/bin/"
+    install -m 644 LICENSE README.md config.example.yml numruster.service "$OUT/bin/"
     python3 scripts/notices.py > "$OUT/bin/THIRD-PARTY-NOTICES.txt"
     mkdir -p dist
     rm -f "$OUT/$archive"
     (
         cd "$OUT/bin"
         sha256sum numruster-* > SHA256SUMS
-        zip -q "../$archive" numruster-* README.md config.example.yml numruster.service THIRD-PARTY-NOTICES.txt SHA256SUMS
+        zip -q "../$archive" numruster-* LICENSE README.md config.example.yml numruster.service THIRD-PARTY-NOTICES.txt SHA256SUMS
     )
     mv "$OUT/$archive" dist/
     (
