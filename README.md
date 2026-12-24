@@ -160,6 +160,10 @@ python3 scripts/smoke.py target/release/numruster
 ./build-all.sh linux-arm64 windows-amd64.exe
 ```
 
+### Проверка зависимостей
+
+Сценарий `.github/workflows/audit.yml` проверяет зависимости Rust и jQuery на известные уязвимости: при каждой отправке в `master`, в pull request и раз в неделю. Локально зависимости Rust проверяет `cargo audit`.
+
 ### Выпуск версии
 
 Архивы собирает и публикует GitHub Actions, сценарий `.github/workflows/release.yml`. Он проверяет код, собирает все платформы, запускает программы для Linux, macOS и Windows и создаёт релиз с архивами. Если у GitHub нет свободного компьютера macOS, релиз выходит без запуска на нём. Тег должен совпадать с версией в `Cargo.toml`, с буквой `v` впереди.

@@ -24,6 +24,7 @@ Building requires Rust 1.98+ and a C compiler. Cross-compilation tools are liste
 - `./build.sh`: native release ZIP and checksum in `dist/`.
 - `./build-all.sh [PLATFORM...]`: binaries for all or the named platforms.
 - Pushing a `v*` tag that matches the version in `Cargo.toml` publishes a release through GitHub Actions.
+- `.github/workflows/audit.yml` checks dependencies for known vulnerabilities on pushes to `master`, on pull requests and weekly.
 - `python3 scripts/smoke.py target/release/numruster`: smoke test over local TCP, after a release build.
 - `cargo run --locked -- --data-dir DIR --serve-only`: local server without background jobs.
 

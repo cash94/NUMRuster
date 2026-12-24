@@ -24,7 +24,9 @@ python3 scripts/smoke.py target/release/numruster  # real TCP on 127.0.0.1, no e
 
 Running the binary without a mode flag immediately starts all jobs against the live tracker, TMDB and Gemini, and spends API quota. For local work use `cargo run --locked -- --data-dir DIR --serve-only`, or `--check-config` to validate settings only. With `domain` set, `--serve-only` still requests a certificate. Every mode requires both API keys to be non-empty.
 
-Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed, or manually for an existing tag. The tag must equal `v` plus the version in `Cargo.toml`. The platform list comes from `build-all.sh --list`.
+Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed, or manually for an existing tag. The tag must equal `v` plus the version in `Cargo.toml`. The platform list comes from `build-all.sh --list`. `.github/workflows/audit.yml` checks `Cargo.lock` and jQuery for known vulnerabilities on every push to `master`, on pull requests and weekly.
+
+`web/public/js/jquery.min.js` is the unmodified official file, so its hash can be compared with the jQuery CDN.
 
 ## Architecture
 
