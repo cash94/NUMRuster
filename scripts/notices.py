@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect notices for the Rust dependencies used in a build for one target or, without one, all targets."""
+"""Collect notices for jQuery and the Rust dependencies used in a build for one target or, without one, all targets."""
 import json
 from pathlib import Path
 import subprocess
@@ -12,6 +12,8 @@ def main(target=None):
         "--offline", *(["--filter-platform", target] if target else []),
     ])
     packages = json.loads(data)["packages"]
+    print("--- jQuery (MIT) ---")
+    print((Path(__file__).parent.parent / "assets/jquery-license.txt").read_text(encoding="utf-8"))
     for package in sorted(packages, key=lambda p: (p["name"], p["version"])):
         if not package["source"]:
             continue
