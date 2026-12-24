@@ -64,9 +64,11 @@ build() {
             for object in crt1 crti crtn; do
                 flags+=" -C link-arg=$root/lib/$object.o"
             done
-            # At -O3 Clang 18 miscompiles SQLite for MIPS64: closing the database
-            # corrupts the heap. This option follows Cargo's own and wins.
-            export "CC_$var=$root/cc" "AR_$var=$LLVM/llvm-ar" "CFLAGS_$var=-O1"
+            # LLVM (18 and 22) miscompiles SQLite for MIPS64. When its default register
+            # allocator spills the result of a sign extension, it stores the value from
+            # before the extension, and closing the database corrupts the heap. The fast
+            # allocator has no such code. -O1 follows Cargo's own option and wins.
+            export "CC_$var=$root/cc" "AR_$var=$LLVM/llvm-ar" "CFLAGS_$var=-O1 -mllvm -regalloc=fast"
             RUSTC_BOOTSTRAP=1 RUSTFLAGS="$flags" cargo build "${args[@]}" -Z build-std=std,panic_unwind
             ;;
         ndk)

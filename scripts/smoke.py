@@ -64,6 +64,18 @@ def check_https(port, password):
     assert status == 200 and b"test-only" not in payload
 
 
+def check_migration(exe, env):
+    """Write, checkpoint and close a real database. The archive has no fixture, so skip it there."""
+    source = Path(__file__).resolve().parent.parent / "tests/fixtures/numparser-le.db"
+    if not source.exists():
+        return
+    with tempfile.TemporaryDirectory(prefix="numruster-smoke-") as root:
+        for added in (40, 0):
+            result = subprocess.run([str(exe), "--data-dir", root, "--migrate", str(source)],
+                                    env=env, check=True, capture_output=True)
+            assert f"релизы: {added} из 40".encode() in result.stdout, result.stdout
+
+
 def smoke(exe):
     with tempfile.TemporaryDirectory(prefix="numruster-smoke-") as name:
         root = Path(name)
@@ -127,6 +139,7 @@ def smoke(exe):
                 raise
         # Windows has no SIGTERM: terminate() ends the process with code 1.
         assert proc.returncode == (1 if os.name == "nt" else 0), proc.returncode
+        check_migration(exe, env)
         print("NUMRuster loopback smoke test passed")
 
 
