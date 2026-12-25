@@ -64,6 +64,16 @@
                     <span>Google AI Studio key</span>
                     <input name="aigkey" type="password" autocomplete="off">
                 </label>
+
+                <label class="settings-field settings-field-wide">
+                    <span>Ключ Кинопоиска (kinopoiskapiunofficial.tech)</span>
+                    <input name="kptoken" type="password" autocomplete="off">
+                </label>
+
+                <label class="settings-check settings-field-wide">
+                    <input name="collections" type="checkbox">
+                    <span>Собирать подборки Gemini</span>
+                </label>
             </div>
 
             <div class="settings-actions">
@@ -101,6 +111,8 @@
         form.elements.useproxy.checked = Boolean(settings.useproxy)
         form.elements.tmdbtoken.value = settings.tmdbtoken || ''
         form.elements.aigkey.value = settings.aigkey || ''
+        form.elements.kptoken.value = settings.kptoken || ''
+        form.elements.collections.checked = Boolean(settings.collections)
     }
 
     function collectSettings() {
@@ -112,7 +124,9 @@
             proxy: form.elements.proxy.value.trim(),
             useproxy: form.elements.useproxy.checked,
             tmdbtoken: form.elements.tmdbtoken.value.trim(),
-            aigkey: form.elements.aigkey.value.trim()
+            aigkey: form.elements.aigkey.value.trim(),
+            kptoken: form.elements.kptoken.value.trim(),
+            collections: form.elements.collections.checked
         }
     }
 

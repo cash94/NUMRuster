@@ -1,7 +1,7 @@
 mod common;
 
 use anyhow::Result;
-use common::{Fake, movie, ok};
+use common::{Fake, FakeWithLogos, movie, ok};
 use flate2::read::{DeflateDecoder, GzDecoder};
 use numruster::{
     collections::unfinished,
@@ -174,7 +174,11 @@ async fn tv_alias_search_stays_in_tv_and_disambiguates_by_year() -> Result<()> {
             if req.service == Service::Tracker {
                 return html("");
             }
-            assert_eq!(req.url.path(), "/3/search/tv");
+            match req.url.path() {
+                "/3/tv/4" => return ok(json!({"id":4, "last_air_date":"2025-02-03"})),
+                "/3/tv/4/alternative_titles" => return ok(json!({"results":[]})),
+                path => assert_eq!(path, "/3/search/tv"),
+            }
             let args: std::collections::HashMap<_, _> = req.url.query_pairs().collect();
             if args["query"] == "Мир" {
                 return ok(json!({"results":[]}));
@@ -191,7 +195,9 @@ async fn tv_alias_search_stays_in_tv_and_disambiguates_by_year() -> Result<()> {
         })),
     );
     let tmdb = Tmdb { http, store };
-    assert_eq!(tmdb.resolve(Kind::Tv, &row).await?.unwrap().id, 4);
+    let entity = tmdb.resolve(Kind::Tv, &row).await?.unwrap();
+    assert_eq!((entity.id, entity.detailed), (4, true));
+    assert_eq!(entity.last_air_date, "03.02.2025");
     Ok(())
 }
 
@@ -703,7 +709,9 @@ async fn exports_every_release_group_and_prefers_best_version_on_same_day() -> R
         let mut item = movie();
         item["genre_ids"] = json!([]);
         item["vote_count"] = json!(0);
-        let entity = numruster::tmdb::Entity::parse(kind, &item).unwrap();
+        let mut entity = numruster::tmdb::Entity::parse(kind, &item).unwrap();
+        entity.detailed = true;
+        entity.updated = jiff::Timestamp::now().as_second();
         store.cache(kind.name(), 77, "", &serde_json::to_value(&entity)?)?;
         for quality in [200, 308] {
             let hash = format!("{category}{quality}");
@@ -789,10 +797,275 @@ async fn stale_external_id_falls_back_to_title_but_unauthorized_keeps_good_relea
                 body: vec![],
             },
             "/3/search/movie" => ok(json!({"results":[movie()]})),
+            "/3/movie/77" => ok(movie()),
+            "/3/movie/77/alternative_titles" => ok(json!({"titles":[]})),
             p => panic!("unexpected path {p}"),
         })),
     );
     publisher.recent(2026).await?;
     assert_eq!(read(&release)["items"][0]["id"], 77);
+    Ok(())
+}
+
+fn release(hash: &str, category: &str, name: &str, year: i32) -> Torrent {
+    Torrent {
+        name: name.into(),
+        title: format!("{name} ({year})"),
+        year,
+        categories: category.into(),
+        hash: hash.into(),
+        link: format!("/torrent/{hash}"),
+        video_quality: 200,
+        create_date: "2026-01-13T00:00:00Z".into(),
+        ..Torrent::default()
+    }
+}
+
+fn ids(release: &Value) -> Vec<i64> {
+    let items = release["items"].as_array().unwrap();
+    items.iter().map(|i| i["id"].as_i64().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn publishes_kinopoisk_collections_with_local_releases() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let paths = Paths::new(root.path(), root.path());
+    let store = Arc::new(Store::open(&paths.db())?);
+    let by_kp = Torrent {
+        kp_id: "11".into(),
+        ..release("a", "Movie", "Other name", 2020)
+    };
+    // The same ID on a release of the wrong kind must not be used.
+    let wrong = Torrent {
+        kp_id: "12".into(),
+        ..release("b", "Series", "Soundtrack", 2021)
+    };
+    let by_title = release("c", "Movie", "Second", 2021);
+    let show = release("d", "TVShow", "Show", 2019);
+    store.merge(&[by_kp, wrong, by_title, show])?;
+    let catalog = Arc::new(Catalog::new(store.load()?));
+    let transport = |quota: bool| {
+        let mut http = Http::with_transport(
+            "https://fixture.test",
+            Arc::new(Fake(move |req: &Request| {
+                let args: std::collections::HashMap<_, _> = req.url.query_pairs().collect();
+                if req.service == Service::Kinopoisk {
+                    if !quota {
+                        return Reply {
+                            status: 402,
+                            body: vec![],
+                        };
+                    }
+                    let reality = args.contains_key("countries");
+                    let item = |id: i64, imdb: &str, name: &str, year: i64| {
+                        json!({"kinopoiskId":id, "imdbId":imdb, "nameRu":name, "year":year,
+                               "nameOriginal":null})
+                    };
+                    let items = match (&*args["type"], &*args["page"]) {
+                        ("TV_SHOW", "1") if reality => vec![item(20, "", "Show", 2020)],
+                        ("TOP_POPULAR_ALL", "1") => {
+                            vec![item(11, "tt1", "First", 2020), item(12, "", "Second", 2022)]
+                        }
+                        ("TOP_POPULAR_ALL", "2") => {
+                            let mut series = item(15, "tt15", "Second", 2021);
+                            series["type"] = json!("TV_SERIES");
+                            vec![
+                                item(13, "", "No release", 2020),
+                                item(14, "", "Unknown", 2020),
+                                series,
+                            ]
+                        }
+                        _ => vec![],
+                    };
+                    return ok(json!({"totalPages":2, "items":items}));
+                }
+                let found = |id: i64, name: &str, date: &str| json!({"id":id, "title":name, "original_title":name, "release_date":date});
+                match req.url.path() {
+                    "/3/find/tt1" => ok(json!({"movie_results":[{"id":1}]})),
+                    "/3/find/tt15" => ok(json!({"movie_results":[]})),
+                    "/3/movie/1" => ok(found(1, "First", "2020-01-01")),
+                    "/3/movie/2" => ok(found(2, "Second", "2021-01-01")),
+                    "/3/movie/3" => ok(found(3, "No release", "2020-01-01")),
+                    "/3/tv/4" => ok(found(4, "Show", "2019-01-01")),
+                    p if p.ends_with("/alternative_titles") => ok(json!({"titles":[]})),
+                    "/3/search/movie" => ok(json!({"results": match &*args["query"] {
+                        "Second" => vec![found(9, "Second", "1990-01-01"),
+                                         found(2, "Second", "2021-01-01")],
+                        // The exact title wins over the first result.
+                        "No release" => vec![found(9, "No release 2", "2020-01-01"),
+                                             found(3, "No release", "2020-01-01")],
+                        _ => vec![],
+                    }})),
+                    "/3/search/tv" => ok(json!({"results":[found(4, "Show", "2019-01-01")]})),
+                    path => panic!("unexpected request {path}"),
+                }
+            })),
+        );
+        http.kinopoisk = true;
+        http
+    };
+    let mut publisher = Publisher {
+        paths: paths.clone(),
+        catalog,
+        tmdb: Tmdb {
+            http: transport(true),
+            store,
+        },
+    };
+    // Seven collections are empty in this test. They do not stop the others.
+    let error = publisher.kinopoisk().await.unwrap_err();
+    assert!(error.to_string().starts_with("7 "), "{error}");
+    let path = paths.releases.join("kp_popular_id.json");
+    let popular = read(&path);
+    assert_eq!(ids(&popular), [1, 2, 3]);
+    // Without a release the item keeps its title and an empty list.
+    assert_eq!(popular["items"][2]["torrent"], json!([]));
+    assert_eq!(popular["items"][2]["title"], "No release");
+    assert!(popular["items"][0].get("title").is_none());
+    assert_eq!(popular["items"][0]["torrent"][0]["name"], "Other name");
+    assert_eq!(popular["items"][1]["torrent"][0]["name"], "Second");
+    let reality = read(&paths.releases.join("kp_reality_id.json"));
+    assert_eq!(ids(&reality), [4]);
+    assert_eq!(reality["items"][0]["media_type"], "tv");
+    assert!(!paths.releases.join("kp_love_id.json").exists());
+
+    // Without quota nothing is replaced, and the rest is not requested.
+    let old = fs::read(&path)?;
+    publisher.tmdb.http = transport(false);
+    let error = publisher.kinopoisk().await.unwrap_err();
+    assert!(error.to_string().starts_with("1 "), "{error}");
+    assert_eq!(fs::read(&path)?, old);
+    Ok(())
+}
+
+#[tokio::test]
+async fn adds_images_once_refreshes_series_and_drops_finished_ones() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let paths = Paths::new(root.path(), root.path());
+    let store = Arc::new(Store::open(&paths.db())?);
+    let now = jiff::Timestamp::now().as_second();
+    let mut rows = Vec::new();
+    // Series 1 returned with a new season after its record had expired.
+    // Series 2 is finished, series 3 cannot be updated and keeps its record.
+    for (id, last, age) in [
+        (1, "2019-01-01", 8),
+        (2, "2019-01-01", 1),
+        (3, "2026-01-01", 8),
+    ] {
+        let mut entity = numruster::tmdb::Entity::parse(
+            Kind::Tv,
+            &json!({"id":id, "name":"S", "first_air_date":"2014-01-01", "last_air_date":last}),
+        )
+        .unwrap();
+        entity.imdb_id = format!("tt{id}");
+        entity.detailed = true;
+        entity.updated = now - age * 24 * 3600;
+        store.cache("tv", id, &entity.imdb_id, &serde_json::to_value(&entity)?)?;
+        rows.push(release(
+            &format!("h{id}"),
+            "Series",
+            &format!("S{id}"),
+            2014,
+        ));
+    }
+    store.merge(&rows)?;
+    for id in 1..=3 {
+        store.associate(&format!("h{id}"), "tv", id)?;
+    }
+    let images = Arc::new(AtomicUsize::new(0));
+    let log = images.clone();
+    let http = Http::with_transport(
+        "https://fixture.test",
+        Arc::new(FakeWithLogos(move |req: &Request| match req.url.path() {
+            "/3/tv/1" => ok(json!({
+                "id":1, "name":"S", "first_air_date":"2014-01-01", "last_air_date":"2026-02-01",
+                "poster_path":"/p.jpg", "backdrop_path":"/b.jpg"
+            })),
+            "/3/tv/3" => Reply {
+                status: 404,
+                body: vec![],
+            },
+            "/3/tv/1/alternative_titles" => ok(json!({"results":[]})),
+            "/3/tv/1/images" => {
+                log.fetch_add(1, Ordering::SeqCst);
+                ok(json!({"logos":[{"file_path":"/l.png","iso_639_1":"ru","aspect_ratio":2.5}]}))
+            }
+            "/3/tv/3/images" => {
+                log.fetch_add(1, Ordering::SeqCst);
+                ok(json!({"logos":[]}))
+            }
+            path => panic!("unexpected request {path}"),
+        })),
+    );
+    let publisher = Publisher {
+        paths: paths.clone(),
+        catalog: Arc::new(Catalog::new(store.load()?)),
+        tmdb: Tmdb {
+            http,
+            store: store.clone(),
+        },
+    };
+    for _ in 0..2 {
+        publisher.recent(2026).await?;
+        let data = read(&paths.releases.join("tv_id.json"));
+        assert_eq!(ids(&data), [3, 1]);
+        let item = &data["items"][1];
+        assert_eq!(item["poster_path"], "https://image.tmdb.org/t/p/w342/p.jpg");
+        assert_eq!(
+            item["backdrop_path"],
+            "https://image.tmdb.org/t/p/w1280/b.jpg"
+        );
+        assert_eq!(
+            item["logo"],
+            json!({"file_path":"/l.png", "aspect_ratio":2.5, "lang":"ru"})
+        );
+        assert!(data["items"][0].get("logo").is_none());
+        assert_eq!(images.load(Ordering::SeqCst), 2);
+    }
+    assert_eq!(store.by_id("tv", 1)?.unwrap()["imdb_id"], "tt1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn collections_can_be_switched_off_together_with_their_key() -> Result<()> {
+    use numruster::{
+        config::{Config, Overrides},
+        jobs::{Job, Jobs},
+    };
+
+    let root = tempfile::tempdir()?;
+    let paths = Paths::new(root.path(), root.path());
+    let ports = Config::default().ports();
+    fs::write(&paths.config, "tmdbtoken: test\ncollections: false\n")?;
+    let jobs = Jobs::open(paths.clone(), Overrides::default(), ports)?;
+    jobs.run_all(&[Job::Collections]).await?;
+    assert!(!paths.state.join("collections.json").exists());
+    fs::write(&paths.config, "tmdbtoken: test\n")?;
+    assert!(jobs.run_all(&[Job::Collections]).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn legends_include_films_without_releases() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let paths = Paths::new(root.path(), root.path());
+    let store = Arc::new(Store::open(&paths.db())?);
+    let http = Http::with_transport(
+        "https://fixture.test",
+        Arc::new(Fake(|req: &Request| match req.url.path() {
+            "/3/movie/top_rated" => ok(json!({"results":[movie()]})),
+            "/3/movie/77/alternative_titles" => ok(json!({"titles":[]})),
+            path => panic!("unexpected request {path}"),
+        })),
+    );
+    let publisher = Publisher {
+        paths: paths.clone(),
+        catalog: Arc::new(Catalog::default()),
+        tmdb: Tmdb { http, store },
+    };
+    publisher.legends().await?;
+    let item = &read(&paths.releases.join("legends_id.json"))["items"][0];
+    assert_eq!(item["title"], "Ёлки");
+    assert_eq!(item["torrent"], json!([]));
     Ok(())
 }

@@ -124,7 +124,7 @@ test('text fields remain text and unsafe link schemes are dropped', t => {
 
 test('loads and saves a full settings payload and displays restart and error states', async t => {
     const initial = { host: 'http://fixture.test', port: '38888', httpsport: '8443', domain: 'media.example.com', useproxy: false,
-        proxy: '', tmdbtoken: 'Bearer test', aigkey: 'test' }
+        proxy: '', tmdbtoken: 'Bearer test', aigkey: 'test', kptoken: 'kp', collections: false }
     const posts = []
     const window = launch('settings', w => {
         w.fetch = async (url, options) => {

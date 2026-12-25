@@ -54,8 +54,11 @@ fn imports_go_database_and_leaves_it_unchanged() {
                 "vote_average": 7.5, "vote_count": 1200, "popularity": 12.25,
                 "poster": "https://image.tmdb.org/t/p/w500/poster.jpg",
                 "backdrop": "https://image.tmdb.org/t/p/w1280/back.jpg",
+                "last_air_date": "", "logo": null, "logo_checked": false,
+                "detailed": false, "updated": movie["updated"],
             })
         );
+        assert!(movie["updated"].as_i64().unwrap() > 0);
         let tv = store.by_hash("tv", &hash(1)).unwrap().unwrap();
         assert_eq!(tv["title"], "Сериал");
         assert_eq!(tv["year"], 2015);

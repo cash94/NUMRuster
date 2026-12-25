@@ -22,7 +22,7 @@ cargo bench --locked --bench catalog             # offline; NUMRUSTER_BENCH_ROWS
 python3 scripts/smoke.py target/release/numruster  # real TCP on 127.0.0.1, no external APIs
 ```
 
-Running the binary without a mode flag immediately starts all jobs against the live tracker, TMDB and Gemini, and spends API quota. For local work use `cargo run --locked -- --data-dir DIR --serve-only`, or `--check-config` to validate settings only. With `domain` set, `--serve-only` still requests a certificate. Every mode requires both API keys to be non-empty.
+Running the binary without a mode flag immediately starts all jobs against the live tracker, TMDB and Gemini, and spends API quota. For local work use `cargo run --locked -- --data-dir DIR --serve-only`, or `--check-config` to validate settings only. With `domain` set, `--serve-only` still requests a certificate. Every mode requires the TMDB key, and also the Gemini key unless `collections` is `false`.
 
 Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed, or manually for an existing tag. The tag must equal `v` plus the version in `Cargo.toml`. The platform list comes from `build-all.sh --list`. `.github/workflows/audit.yml` checks `Cargo.lock` and jQuery for known vulnerabilities on every push to `master`, on pull requests and weekly.
 
@@ -36,7 +36,7 @@ Data flow of a job (`Jobs::process` in `src/jobs.rs`):
 
 1. `scan.rs` (only `releases`) walks 11 tracker categories concurrently, with pages sequential within each. `parser/` turns HTML into `Torrent` rows, and `Store::save_page` commits each page together with its resume cursor.
 2. `Jobs::refresh` drains changed rows from the store and swaps in a new `Arc<Catalog>` through a `watch` channel.
-3. `releases::Publisher` selects rows from that snapshot, resolves them with `Tmdb::resolve`, and writes the release files. `collections.rs` adds the Gemini collections as another `impl Publisher`, with covers from `cover/`.
+3. `releases::Publisher` selects rows from that snapshot, resolves them with `Tmdb::resolve`, and writes the release files. `releases/filters.rs` limits films and series by year and rating. `releases/kinopoisk.rs` builds the `kp_*_id.json` files, and `collections.rs` adds the Gemini collections with covers from `cover/`. Both are further `impl Publisher` blocks.
 4. A second refresh picks up newly discovered IDs, then `export::save_catalog` writes `rutor.ls`.
 
 Key design points:
@@ -45,7 +45,7 @@ Key design points:
 - **Change tracking:** `Store` relies on a TEMP table and triggers on its own connection, so writes made through any other connection never reach the running catalog.
 - **Portable dependencies:** the platforms include big-endian and 32-bit MIPS without an FPU. Avoid crates that need system libraries, 64-bit atomics or a TLS library other than `rustls` with `ring`.
 - **SQLite** is bundled through `libsqlite3-sys`. The wrapper in `src/store/sqlite.rs` accepts only static SQL and text parameters, and reads only the first column, which must be non-null text.
-- **TMDB matching:** `Tmdb::resolve` tries the cached match by hash, then the IMDb ID from the row or tracker page, then a title search within one year. It accepts only an unambiguous candidate. Cached entities are keyed by media kind and ID.
+- **TMDB matching:** `Tmdb::resolve` tries the cached match by hash, then the IMDb ID from the row or tracker page, then a title search within one year. It accepts only an unambiguous candidate. Cached entities are keyed by media kind and ID. Search results are replaced with full details, series are refreshed weekly, and a logo is requested once per title.
 - **Outbound HTTP:** everything goes through `Http` (`src/http.rs`), which owns retries and delegates to the `Transport` trait. The real transport, `Network`, adds per-service credentials. Proxies apply only to the tracker and TMDB.
 - **Configuration:** `config.yml` is read by a small custom parser for flat scalars, not a YAML library. Precedence is CLI, environment, file, defaults. Each job re-reads it, and each search re-reads the host; a port change needs a restart.
 - **Paths:** without `--data-dir`, config and `public/releases/` live in the working directory, while the database, `rutor.ls`, `collections.json`, `aig.key` and hook scripts live next to the executable (`Paths` in `src/files.rs`).
@@ -53,7 +53,7 @@ Key design points:
 
 ## Invariants
 
-- **Go compatibility:** output must match NUMParser 1.12. `tests/fixtures/*.go.json` are reference outputs from the Go version, so do not regenerate them from Rust output. Easily broken details are the PascalCase `Torrent` fields with `IMDBID` and `KPID`, `null` for missing `Names`, gzip for `/releases/*.json`, and raw DEFLATE for `rutor.ls`.
+- **Go compatibility:** output must match NUMParser 1.12, apart from the additional `poster_path`, `backdrop_path` and `logo` fields and the filters listed in `README.md`. `tests/fixtures/*.go.json` are reference outputs from the Go version, so do not regenerate them from Rust output. Easily broken details are the PascalCase `Torrent` fields with `IMDBID` and `KPID`, `null` for missing `Names`, gzip for `/releases/*.json`, and raw DEFLATE for `rutor.ls`.
 - **Keep the last good release:** a failed or empty result must not replace a published file. Write through `files::atomic_write`.
 - **Settings are for the local network only:** `local_only` in `src/web.rs` accepts loopback, private and link-local peers and checks `Host` (against DNS rebinding), `Origin` and forwarding headers, while search and releases are public. `host` appears in public output and must never contain credentials.
 - **HTTPS access from outside:** `src/https/` serves the same routes on a second port, 8443 by default. `guard` requires a session for everything except the login page and its assets, even for LAN peers, because routers can hide the real address. Settings sent there must go through `hide_secrets`. `httpspassword` is stored in `config.yml`, created on the first start, and no settings API may return or change it. The plain HTTP port must never accept the password.

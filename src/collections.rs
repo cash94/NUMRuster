@@ -208,7 +208,8 @@ impl Publisher {
                 let Some(entity) = self.tmdb.collection_movie(&name, year).await? else {
                     return Ok(None);
                 };
-                Ok::<_, anyhow::Error>(self.match_local(entity).await)
+                let found = self.match_local(entity).await;
+                Ok::<_, anyhow::Error>(found.row.is_some().then_some(found))
             })
             .buffered(4);
         let mut rows = Vec::new();
@@ -257,7 +258,7 @@ impl Publisher {
         idx: usize,
         collection: &Collection,
     ) -> Result<Option<(Release, Option<Vec<u8>>)>> {
-        let found = self.parts(collection).await?;
+        let found = self.add_logos(self.parts(collection).await?).await;
         if found.is_empty() {
             return Ok(None);
         }

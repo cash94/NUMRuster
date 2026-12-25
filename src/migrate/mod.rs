@@ -9,6 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use bolt::Bolt;
+use jiff::Timestamp;
 use serde_json::Value;
 use std::path::Path;
 
@@ -111,7 +112,7 @@ fn torrent(value: &[u8]) -> Option<Torrent> {
 /// and reuse the usual parser.
 fn entity(kind: Kind, value: &[u8]) -> Option<Entity> {
     let mut data: Value = serde_json::from_slice(value).ok()?;
-    for field in ["release_date", "first_air_date"] {
+    for field in ["release_date", "first_air_date", "last_air_date"] {
         let date = data[field].as_str().unwrap_or_default().to_owned();
         let parts: Vec<_> = date.split('.').collect();
         if let [day, month, year] = parts[..] {
@@ -128,6 +129,14 @@ fn entity(kind: Kind, value: &[u8]) -> Option<Entity> {
     if !imdb(&entity.imdb_id) {
         entity.imdb_id.clear();
     }
+    // Go stored search results as well. Only full records have a status.
+    entity.detailed = data["status"].as_str().is_some_and(|s| !s.is_empty());
+    entity.updated = data["update_date"]
+        .as_str()
+        .and_then(|s| s.parse::<Timestamp>().ok())
+        .map_or(0, Timestamp::as_second);
+    entity.logo = serde_json::from_value(data["logo"].take()).unwrap_or_default();
+    entity.logo_checked = data["logo_checked"] == true;
     entity.titles = data["titles"]
         .as_array()
         .into_iter()
@@ -135,4 +144,25 @@ fn entity(kind: Kind, value: &[u8]) -> Option<Entity> {
         .filter_map(|title| title.as_str().map(str::to_owned))
         .collect();
     Some(entity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_logos_episode_dates_and_record_age() {
+        let full = br#"{"id":5, "name":"S", "status":"Ended", "first_air_date":"01.02.2014",
+            "last_air_date":"03.04.2025", "update_date":"2026-12-24T03:00:00.5+03:00",
+            "logo":{"file_path":"/l.png","lang":"ru"}, "logo_checked":true}"#;
+        let e = entity(Kind::Tv, full).unwrap();
+        assert_eq!((&*e.last_air_date, e.year), ("03.04.2025", 2014));
+        assert_eq!(e.logo.unwrap().file_path, "/l.png");
+        assert!(e.logo_checked && e.detailed);
+        assert_eq!(e.updated, 1_798_070_400);
+
+        let found = br#"{"id":6, "title":"F", "status":"", "update_date":"0001-01-01T00:00:00Z"}"#;
+        let e = entity(Kind::Movie, found).unwrap();
+        assert!(e.logo.is_none() && !e.logo_checked && !e.detailed);
+    }
 }

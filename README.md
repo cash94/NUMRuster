@@ -50,7 +50,9 @@ test -e config.yml || install -m 600 config.example.yml config.yml
 | `proxy` | `PROXY_RUTOR` | `--proxy` | URL HTTP(S), SOCKS4/4a или SOCKS5/5h |
 | `useproxy` | `USEPROXY_RUTOR` | `--useproxy` | Циклический выбор из `proxy.list`, по умолчанию выключен |
 | `tmdbtoken` | | | Полный заголовок Authorization для TMDB |
-| `aigkey` | | | Ключ Google AI Studio, при пустом поле читается `aig.key` |
+| `aigkey` | | | Ключ Google AI Studio, при пустом поле читается `aig.key`. Не нужен при `collections: false` |
+| `kptoken` | | | Ключ kinopoiskapiunofficial.tech для подборок Кинопоиска, без него они не собираются |
+| `collections` | | | Собирать подборки Gemini, по умолчанию `true` |
 
 Модель задаёт `GEMINI_MODEL`, по умолчанию `gemini-3.5-flash-lite`. Это [рекомендованная Google замена](https://aistudio.google.com/docs/deprecations) исходной `gemini-2.5-flash`. Выбор модели не меняет API настроек.
 
@@ -67,7 +69,7 @@ test -e config.yml || install -m 600 config.example.yml config.yml
 - `POST /api/settings` принимает объект всех полей настроек с `port` и `httpsport` в виде строк. Настройки сохраняются атомарно. Поиск читает новый хост при следующем запросе, фоновые задания получают новую конфигурацию при старте. Поле `restart_required` указывает на смену порта. Пароль HTTPS не возвращается и не принимается. Аргументы и окружение сохраняют приоритет.
 - `GET /releases/rutor.ls` выдаёт массив записей JSON, сжатый raw DEFLATE. Локальная копия `rutor.ls` идентична опубликованной.
 - Загрузки из `/releases/` поддерживают `HEAD`, `If-Modified-Since` и докачку с одним диапазоном байтов. Чтобы продолжить загрузку той же версии, передайте значение `Last-Modified` в `If-Range`.
-- Файлы `/releases/*.json` содержат gzip без автоматической HTTP-распаковки. Списки включают `movies_id.json`, `4k_id.json`, `tv_id.json`, `cartoons_id.json`, `cartoons_tv_id.json`, `anime_id.json`, `legends_id.json` и `movies_id_YYYY.json`. Подборки находятся в `colls_movie_ai.json`, обложки в `imgs/N.png`.
+- Файлы `/releases/*.json` содержат gzip без автоматической HTTP-распаковки. Списки включают `movies_id.json`, `4k_id.json`, `tv_id.json`, `cartoons_id.json`, `cartoons_tv_id.json`, `anime_id.json`, `legends_id.json` и `movies_id_YYYY.json`. Подборки Кинопоиска находятся в `kp_*_id.json`, подборки Gemini в `colls_movie_ai.json`, обложки в `imgs/N.png`. У элементов есть постер `poster_path`, кадр `backdrop_path` и логотип `logo`. Если для фильма или сериала из «Легенд» и подборок Кинопоиска нет раздачи, массив `torrent` пуст, а название записано в поле `title`.
 
 ```bash
 curl -fsSG http://127.0.0.1:38888/search --data-urlencode 'query=2025'
@@ -127,8 +129,10 @@ NUMRuster создаёт пустую SQLite `db/numruster.sqlite3`. Первы�
 | Задание | Расписание | Результат |
 | --- | --- | --- |
 | `releases` | Каждые 3 часа с 02:00 до 23:00 | 11 категорий, 6 списков и каталог |
-| `years` | Ежедневно в 02:30 | «Легенды» и годовые списки с 1980 года |
+| `years` | Ежедневно в 02:30 | «Легенды», подборки Кинопоиска и годовые списки с 1980 года |
 | `collections` | Пятница в 00:00 | 50 подборок, ротация после 160 часов |
+
+В «Фильмы» входят картины этого и двух прошлых лет, в «Сериалы» — сериалы, у которых последняя серия вышла в эти же годы. Оценка TMDB в обоих списках выше 6 или ещё не выставлена. «Мультфильмы» охватывают пять прошлых лет. Записи TMDB о сериалах обновляются раз в неделю.
 
 Если часть подборок собрать не удалось, остальные публикуются, а для несобранных остаётся прошлая версия, если она есть. Их названия сохраняются в поле `Pending` файла `collections.json`. Следующий запуск `collections` сначала добирает эти темы, не дожидаясь 160 часов, и только потом при необходимости обновляет весь выпуск.
 

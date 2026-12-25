@@ -9,3 +9,7 @@ useproxy: false
 proxy: ""
 tmdbtoken: ""
 aigkey: ""
+# Ключ kinopoiskapiunofficial.tech для подборок Кинопоиска. Без него подборки не собираются.
+kptoken: ""
+# Подборки Gemini. При false ключ aigkey не нужен.
+collections: true

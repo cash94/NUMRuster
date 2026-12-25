@@ -146,6 +146,10 @@ impl Jobs {
 
     async fn run(&self, job: Job) -> Result<()> {
         let cfg = Config::runtime(&self.app.paths, &self.overrides)?;
+        if job == Job::Collections && !cfg.collections {
+            tracing::info!("collections are off");
+            return Ok(());
+        }
         if cfg.useproxy {
             hook(&self.app.paths, "proxy.sh").await?;
         }
@@ -176,8 +180,9 @@ impl Jobs {
             Job::Releases => publisher.recent(year).await,
             Job::Years => {
                 let legends = publisher.legends().await;
+                let kinopoisk = publisher.kinopoisk().await;
                 let years = publisher.years(year).await;
-                legends.and(years)
+                legends.and(kinopoisk).and(years)
             }
             Job::Collections => publisher.collections().await,
         };

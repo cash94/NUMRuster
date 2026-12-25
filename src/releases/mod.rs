@@ -1,4 +1,6 @@
 pub mod export;
+mod filters;
+mod kinopoisk;
 
 use crate::{
     files::Paths,
@@ -23,8 +25,16 @@ pub struct Publisher {
 
 pub struct Matched {
     pub entity: Entity,
-    pub row: Arc<Torrent>,
+    /// `None` when the title is known to TMDB but has no release.
+    pub row: Option<Arc<Torrent>>,
 }
+
+/// Files hold at most this many titles.
+const LIMIT: usize = 1000;
+/// One series has many releases. 6000 of them gave only 969 suitable series.
+const MAX_SERIES_ROWS: usize = 15_000;
+
+type Filter = fn(&Entity, i32) -> bool;
 
 #[derive(Clone, Copy)]
 enum Group {
@@ -56,14 +66,28 @@ impl Group {
     }
 
     fn accepts(self, t: &Torrent, year: i32) -> bool {
-        let recent = t.year.abs_diff(year) < 2;
         match self {
-            Self::Movies => t.categories == "Movie" && recent && t.video_quality >= 200,
+            Self::Movies => {
+                t.categories == "Movie"
+                    && filters::movie_years(year).contains(&t.year)
+                    && t.video_quality >= 200
+            }
             Self::FourK => t.categories == "Movie" && t.video_quality >= 300,
             Self::Series => t.categories == "Series",
-            Self::Cartoons => t.categories == "CartoonMovie" && recent,
+            Self::Cartoons => {
+                t.categories == "CartoonMovie" && filters::cartoon_years(year).contains(&t.year)
+            }
             Self::CartoonSeries => t.categories == "CartoonSeries",
             Self::Anime => t.categories == "Anime",
+        }
+    }
+
+    /// An extra condition on the TMDB record.
+    fn filter(self) -> Option<Filter> {
+        match self {
+            Self::Movies => Some(filters::movie),
+            Self::Series => Some(filters::series),
+            _ => None,
         }
     }
 }
@@ -94,23 +118,37 @@ fn rank_year(rows: &mut [Matched]) {
 }
 
 impl Publisher {
-    async fn fill(&self, kind: Kind, rows: Vec<Arc<Torrent>>) -> Result<Vec<Matched>> {
+    /// Without a filter the limit counts matched releases, as in the Go version.
+    /// With a filter it counts different suitable titles.
+    async fn fill(
+        &self,
+        kind: Kind,
+        rows: Vec<Arc<Torrent>>,
+        filter: Option<(Filter, i32)>,
+    ) -> Result<Vec<Matched>> {
         let mut seen = HashSet::new();
         let mut found = Vec::new();
         let mut pending = stream::iter(rows)
             .map(|row| async move {
                 let entity = self.tmdb.resolve(kind, &row).await?;
-                Ok::<_, anyhow::Error>(entity.map(|entity| Matched { entity, row }))
+                Ok::<_, anyhow::Error>(entity.map(|entity| Matched {
+                    entity,
+                    row: Some(row),
+                }))
             })
             .buffered(20);
         let mut count = 0;
         while let Some(result) = pending.next().await {
             if let Some(m) = result? {
-                count += 1;
-                if seen.insert(m.entity.id) {
+                if filter.is_some_and(|(fits, year)| !fits(&m.entity, year)) {
+                    continue;
+                }
+                let new = seen.insert(m.entity.id);
+                count += usize::from(new || filter.is_none());
+                if new {
                     found.push(m);
                 }
-                if count == 1000 {
+                if count == LIMIT {
                     break;
                 }
             }
@@ -118,7 +156,22 @@ impl Publisher {
         Ok(found)
     }
 
+    /// A missing logo must not hold back a release. It is requested again later.
+    pub async fn add_logos(&self, found: Vec<Matched>) -> Vec<Matched> {
+        stream::iter(found)
+            .map(|mut m| async move {
+                if let Err(err) = self.tmdb.add_logo(&mut m.entity).await {
+                    tracing::warn!(id = m.entity.id, %err, "logo unavailable");
+                }
+                m
+            })
+            .buffered(10)
+            .collect()
+            .await
+    }
+
     async fn publish(&self, file: &str, found: Vec<Matched>) -> Result<()> {
+        let found = self.add_logos(found).await;
         let path = self.paths.releases.join(file);
         let host = self.tmdb.http.host.clone();
         tracing::info!(file, count = found.len(), "release matches");
@@ -143,9 +196,11 @@ impl Publisher {
         });
         unique(&mut rows);
         if matches!(group, Group::Series) {
-            rows.truncate(2000);
+            rows.truncate(MAX_SERIES_ROWS);
         }
-        let found = self.fill(kind, rows).await?;
+        let found = self
+            .fill(kind, rows, group.filter().map(|fits| (fits, year)))
+            .await?;
         self.publish(group.file(), found).await
     }
 
@@ -182,7 +237,7 @@ impl Publisher {
         for (year, mut rows) in years {
             rows.sort_by(|a, b| preferred(a, b));
             unique(&mut rows);
-            match self.fill(Kind::Movie, rows).await {
+            match self.fill(Kind::Movie, rows, None).await {
                 Ok(mut found) => {
                     rank_year(&mut found);
                     self.publish(&format!("movies_id_{year}.json"), found)
@@ -198,7 +253,7 @@ impl Publisher {
         Ok(())
     }
 
-    pub async fn match_local(&self, entity: Entity) -> Option<Matched> {
+    pub async fn match_local(&self, entity: Entity) -> Matched {
         let lookup = |alias: &str| {
             let q = format!("{} {} {}", entity.title, alias, entity.year);
             self.catalog
@@ -221,10 +276,8 @@ impl Publisher {
                 .filter(|s| !clean(s).is_empty())
                 .find_map(|s| lookup(s));
         }
-        selected.map(|row| Matched {
-            entity,
-            row: Arc::new(row.clone()),
-        })
+        let row = selected.map(|row| Arc::new(row.clone()));
+        Matched { entity, row }
     }
 
     pub async fn legends(&self) -> Result<()> {
@@ -234,15 +287,11 @@ impl Publisher {
             .into_iter()
             .filter(|e| !clean(&e.title).is_empty() && seen.insert(e.id))
             .take(520);
-        let mut pending = stream::iter(entries)
+        let found = stream::iter(entries)
             .map(|e| self.match_local(e))
-            .buffered(8);
-        let mut found = Vec::new();
-        while let Some(m) = pending.next().await {
-            if let Some(m) = m {
-                found.push(m);
-            }
-        }
+            .buffered(8)
+            .collect()
+            .await;
         self.publish("legends_id.json", found).await
     }
 }

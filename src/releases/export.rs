@@ -3,6 +3,7 @@ use crate::{
     files::{Paths, atomic_write},
     model::PublicRows,
     search::Catalog,
+    tmdb::{Logo, image_size},
 };
 use anyhow::Result;
 use flate2::{
@@ -46,7 +47,10 @@ pub struct Link {
 pub struct Item {
     id: i64,
     media_type: &'static str,
-    torrent: [Link; 1],
+    /// Clients take the title from the release, so it is needed without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    torrent: Vec<Link>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     genre_ids: Vec<i64>,
     #[serde(skip_serializing_if = "zero")]
@@ -57,6 +61,12 @@ pub struct Item {
     countries: Vec<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     release_date: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    poster_path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    backdrop_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logo: Option<Logo>,
 }
 
 #[derive(Serialize)]
@@ -69,8 +79,7 @@ struct Release {
 impl Matched {
     pub fn item(&self, host: &str) -> Item {
         let e = &self.entity;
-        let t = &self.row;
-        let link = Link {
+        let link = self.row.as_ref().map(|t| Link {
             name: t.name.clone(),
             date: t.display_date(),
             magnet: t.magnet.clone(),
@@ -81,16 +90,20 @@ impl Matched {
             link: t.absolute_link(host),
             quality: t.video_quality,
             voice: t.audio_quality,
-        };
+        });
         Item {
             id: e.id,
             media_type: e.kind.name(),
-            torrent: [link],
+            title: link.is_none().then(|| e.title.clone()),
+            torrent: link.into_iter().collect(),
             genre_ids: e.genres.clone(),
             vote_average: e.vote_average,
             vote_count: e.vote_count,
             countries: e.countries.clone(),
             release_date: e.release_date.clone(),
+            poster_path: image_size(&e.poster, "w342"),
+            backdrop_path: e.backdrop.clone(),
+            logo: e.logo.clone(),
         }
     }
 }

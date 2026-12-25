@@ -17,6 +17,7 @@ use std::{
 use url::Url;
 
 const TMDB: &str = "https://api.themoviedb.org/3/";
+const KINOPOISK: &str = "https://kinopoiskapiunofficial.tech/api/v2.2/films";
 const DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
 
 fn model_url(model: &str) -> Result<Url> {
@@ -45,6 +46,7 @@ pub enum Service {
     Tmdb,
     Gemini,
     Image,
+    Kinopoisk,
 }
 
 #[derive(Debug)]
@@ -60,6 +62,11 @@ impl std::error::Error for HttpStatus {}
 
 pub(crate) fn not_found(err: &anyhow::Error) -> bool {
     matches!(err.downcast_ref::<HttpStatus>(), Some(HttpStatus(_, 404)))
+}
+
+/// Kinopoisk answers 402 when the quota of the key is used up.
+pub(crate) fn out_of_quota(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref::<HttpStatus>(), Some(HttpStatus(_, 402)))
 }
 
 /// The Gemini requests-per-day quota is used up. Retrying before the reset is useless.
@@ -128,6 +135,7 @@ struct Network {
     next: AtomicUsize,
     token: HeaderValue,
     key: HeaderValue,
+    kinopoisk: HeaderValue,
 }
 
 fn proxy_urls(cfg: &Config, list: &str) -> Result<Vec<String>> {
@@ -178,6 +186,7 @@ impl Network {
             next: AtomicUsize::new(0),
             token: secret(&cfg.tmdbtoken)?,
             key: secret(&cfg.aigkey)?,
+            kinopoisk: secret(&cfg.kptoken)?,
         })
     }
 
@@ -231,6 +240,10 @@ impl Network {
                 .header("accept", "application/json"),
             Service::Gemini => builder.header("x-goog-api-key", &self.key),
             Service::Image => builder.timeout(Duration::from_secs(60)),
+            Service::Kinopoisk => builder
+                .timeout(Duration::from_secs(20))
+                .header("x-api-key", &self.kinopoisk)
+                .header("accept", "application/json"),
         })
     }
 
@@ -272,6 +285,8 @@ impl Transport for Network {
 #[derive(Clone)]
 pub struct Http {
     pub host: String,
+    /// Whether a Kinopoisk key is configured.
+    pub kinopoisk: bool,
     transport: Arc<dyn Transport>,
     gemini: Url,
 }
@@ -282,12 +297,14 @@ impl Http {
         if let Ok(name) = std::env::var("GEMINI_MODEL") {
             http.gemini = model_url(name.trim())?;
         }
+        http.kinopoisk = !cfg.kptoken.is_empty();
         Ok(http)
     }
 
     pub fn with_transport(host: &str, transport: Arc<dyn Transport>) -> Self {
         Self {
             host: host.trim_end_matches('/').to_owned(),
+            kinopoisk: false,
             transport,
             gemini: model_url(DEFAULT_MODEL).expect("valid model name"),
         }
@@ -298,7 +315,7 @@ impl Http {
         let attempts = match service {
             Service::Tracker => 10,
             Service::Tmdb => 6,
-            Service::Image | Service::Gemini => 3,
+            Service::Image | Service::Gemini | Service::Kinopoisk => 3,
         };
         for attempt in 1..=attempts {
             let mut requested = None;
@@ -360,6 +377,14 @@ impl Http {
         url.query_pairs_mut().extend_pairs(params);
         let buf = self.fetch(Service::Tmdb, url, None).await?;
         serde_json::from_slice(&buf).context("invalid TMDB response")
+    }
+
+    /// `path` follows the address of the films endpoint and may be empty.
+    pub async fn kinopoisk(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
+        let mut url = Url::parse(&format!("{KINOPOISK}{path}"))?;
+        url.query_pairs_mut().extend_pairs(params);
+        let buf = self.fetch(Service::Kinopoisk, url, None).await?;
+        serde_json::from_slice(&buf).context("invalid Kinopoisk response")
     }
 
     pub async fn generate(&self, text: &str) -> Result<String> {
@@ -428,6 +453,7 @@ mod tests {
         let cfg = Config {
             tmdbtoken: "Bearer test".into(),
             aigkey: "key".into(),
+            kptoken: "kp".into(),
             proxy: "socks5h://user:pass@localhost:1080".into(),
             ..Config::default()
         };
@@ -437,6 +463,7 @@ mod tests {
             Service::Tmdb,
             Service::Gemini,
             Service::Image,
+            Service::Kinopoisk,
         ] {
             let url = if service == Service::Gemini {
                 model_url(DEFAULT_MODEL)?
@@ -457,6 +484,10 @@ mod tests {
             assert_eq!(
                 hdrs.get("x-goog-api-key").map(HeaderValue::is_sensitive),
                 (service == Service::Gemini).then_some(true)
+            );
+            assert_eq!(
+                hdrs.get("x-api-key").map(HeaderValue::is_sensitive),
+                (service == Service::Kinopoisk).then_some(true)
             );
             assert_eq!(
                 request.method().as_str(),

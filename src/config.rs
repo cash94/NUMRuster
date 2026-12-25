@@ -24,6 +24,9 @@ pub struct Config {
     pub proxy: String,
     pub tmdbtoken: String,
     pub aigkey: String,
+    pub kptoken: String,
+    /// Build film collections with Gemini. Without them its key is not needed.
+    pub collections: bool,
 }
 
 impl Default for Config {
@@ -38,6 +41,8 @@ impl Default for Config {
             proxy: String::new(),
             tmdbtoken: String::new(),
             aigkey: String::new(),
+            kptoken: String::new(),
+            collections: true,
         }
     }
 }
@@ -61,7 +66,7 @@ fn boolean(s: &str) -> Result<bool> {
     match s.to_ascii_lowercase().as_str() {
         "true" | "yes" | "1" | "on" => Ok(true),
         "false" | "no" | "0" | "off" | "" => Ok(false),
-        _ => bail!("useproxy must be true or false"),
+        _ => bail!("expected true or false"),
     }
 }
 
@@ -131,6 +136,8 @@ impl Config {
                 "useproxy" => out.useproxy = boolean(&value)?,
                 "tmdbtoken" => out.tmdbtoken = value,
                 "aigkey" => out.aigkey = value,
+                "kptoken" => out.kptoken = value,
+                "collections" => out.collections = boolean(&value)?,
                 _ => continue,
             }
         }
@@ -194,10 +201,10 @@ impl Config {
             "tmdbtoken is required in config.yml"
         );
         ensure!(
-            !self.aigkey.is_empty(),
+            !self.collections || !self.aigkey.is_empty(),
             "aigkey is required in config.yml or aig.key"
         );
-        for value in [&self.tmdbtoken, &self.aigkey] {
+        for value in [&self.tmdbtoken, &self.aigkey, &self.kptoken] {
             ensure!(
                 axum::http::HeaderValue::from_str(value).is_ok(),
                 "invalid API key format"
@@ -216,6 +223,7 @@ impl Config {
             &mut self.proxy,
             &mut self.tmdbtoken,
             &mut self.aigkey,
+            &mut self.kptoken,
         ] {
             *field = field.trim().to_owned();
         }
@@ -294,7 +302,7 @@ impl Config {
     /// Replace keys and proxy credentials before settings leave the local network.
     pub fn hide_secrets(&mut self) {
         const HIDDEN: &str = "********";
-        for key in [&mut self.tmdbtoken, &mut self.aigkey] {
+        for key in [&mut self.tmdbtoken, &mut self.aigkey, &mut self.kptoken] {
             if !key.is_empty() {
                 *key = HIDDEN.into();
             }
@@ -319,6 +327,7 @@ impl Config {
             (&mut self.proxy, hidden.proxy, &current.proxy),
             (&mut self.tmdbtoken, hidden.tmdbtoken, &current.tmdbtoken),
             (&mut self.aigkey, hidden.aigkey, &current.aigkey),
+            (&mut self.kptoken, hidden.kptoken, &current.kptoken),
         ] {
             if *field == hidden {
                 field.clone_from(stored);
@@ -382,10 +391,12 @@ impl Config {
                 ("proxy", &self.proxy),
                 ("tmdbtoken", &self.tmdbtoken),
                 ("aigkey", &self.aigkey),
+                ("kptoken", &self.kptoken),
             ] {
                 writeln!(out, "{key}: {}", serde_json::to_string(value)?)?;
             }
             writeln!(out, "useproxy: {}", self.useproxy)?;
+            writeln!(out, "collections: {}", self.collections)?;
             Ok(())
         })
     }
@@ -420,10 +431,11 @@ mod tests {
 
     #[test]
     fn reads_go_yaml_and_round_trips_secrets() {
-        let mut cfg = Config::parse("host: https://example.test # base\nport: 3456\nproxy: 'socks5h://example.test:333'\nuseproxy: true\ntmdbtoken: 'Bearer it''s a # token'\naigkey: \" A#Z \"").unwrap();
+        let mut cfg = Config::parse("host: https://example.test # base\nport: 3456\nproxy: 'socks5h://example.test:333'\nuseproxy: true\ntmdbtoken: 'Bearer it''s a # token'\naigkey: \" A#Z \"\nkptoken: kp # key\ncollections: false").unwrap();
         cfg.normalize();
         assert_eq!(cfg.tmdbtoken, "Bearer it's a # token");
         assert_eq!(cfg.aigkey, "A#Z");
+        assert_eq!((&*cfg.kptoken, cfg.collections), ("kp", false));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yml");
         cfg.save(&path).unwrap();
@@ -450,6 +462,11 @@ mod tests {
         fs::write(dir.path().join("aig.key"), " example \n").unwrap();
         cfg.require_keys(&paths).unwrap();
         assert_eq!(cfg.aigkey, "example");
+        fs::remove_file(dir.path().join("aig.key")).unwrap();
+        cfg.aigkey.clear();
+        assert!(cfg.require_keys(&paths).is_err());
+        cfg.collections = false;
+        cfg.require_keys(&paths).unwrap();
     }
 
     #[test]
